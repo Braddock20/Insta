@@ -6,3 +6,7 @@
 
 instagrapi>=3.2.19
 PyYAML>=6.0
+
+# The status cards are drawn with Pillow. It is a dependency of instagrapi
+# already, but the bot uses it directly.
+Pillow>=10.1

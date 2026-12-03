@@ -264,8 +264,19 @@ class RiskGuard:
                 detail=f"reply:{target or ''}",
             )
 
-    def check_visible(self, kind: str, target: str | None = None, text: str | None = None) -> Decision:
-        """May this visible action happen right now?"""
+    def check_visible(
+        self,
+        kind: str,
+        target: str | None = None,
+        text: str | None = None,
+        ignore_gap: bool = False,
+    ) -> Decision:
+        """May this visible action happen right now?
+
+        ignore_gap steps over the pause between two visible actions. It is
+        for the actions a person asked for by hand: the daily ceiling and
+        the safe mode still apply to those.
+        """
         if self.in_safe_mode():
             return Decision(
                 False,
@@ -279,7 +290,7 @@ class RiskGuard:
         # 1. The gap since the last visible action.
         gap_min = self.min_gap
         gap_max = max(self.max_gap, gap_min)
-        if self.state.last_visible_at:
+        if self.state.last_visible_at and not ignore_gap:
             elapsed = time.time() - self.state.last_visible_at
             if elapsed < gap_min:
                 wait = int(gap_min - elapsed)

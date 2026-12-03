@@ -7,9 +7,9 @@ of half a gigabyte, answers in seconds instead of minutes, and stays logged
 in.
 
 It is a working bot, not a framework: it answers DMs, reads notes, views and
-likes stories, follows people back, and takes **81 commands** by DM to
-yourself. New messages arrive over Instagram's push channel, so the answer
-lands in seconds, not minutes.
+likes stories, follows people back, accepts collaboration invitations, posts
+statuses, and takes **95 commands** by DM to yourself. New messages arrive
+over Instagram's push channel, so the answer lands in seconds, not minutes.
 
 ```
    customer DM ──▶ Instagram push channel ──▶ InstaBaileys ──▶ rulebook / AI ──▶ reply
@@ -174,8 +174,12 @@ every account and needs no extra app.
 /unmute        unmute a conversation  /followrequests the accounts waiting
 /approve       accept a follow request /decline     refuse a follow request
 
+/collab        the invitations waiting /collabaccept accept one
+/collaballow   only these accounts      /collabblock  never these accounts
+/autocollab    accept the invitations
+
 /postphoto     publish a photo        /postvideo     publish a video
-/storypost     publish a story
+/storypost     publish a story        /statuspost    publish a status
 
 /risk          the risk dashboard     /quiet <min>   act later
 /pause         stop answering         /resume        start answering
@@ -212,6 +216,7 @@ restart.
 | `/autocomment` | Answers the comments on your posts. |
 | `/autowelcome` | Says hello to new followers. `{username}` is replaced with their name. |
 | `/autostorypost` | Publishes the next photo from `automations.story_folder` as a story. |
+| `/autocollab` | Accepts the collaboration invitations that arrive. |
 
 Every one of them is off by default, goes through the risk guard (the daily
 ceiling, the gap between actions, the warm-up ramp), and never touches the
@@ -223,6 +228,126 @@ same account twice in a day.
 web, not in the API. Instagram never built one. The bot reads notes and can
 answer them with a DM, but there is nothing to like, and pretending
 otherwise would be a lie in the code.
+
+---
+
+## Collaboration invitations
+
+Somebody can invite you to co-author their post. The invitation arrives as a
+direct message, and — when the account does not follow you — as a *message
+request* that nobody reads until it is approved. In the app it is a card
+with a **Review** button, and then **Accept**.
+
+The bot does both taps, with no Facebook Page and no API token:
+
+```
+/collab              the invitations that are waiting
+/collabaccept 1      accept the first one now
+/autocollab on       accept them from now on
+/collaballow @brand  only accept invitations from these accounts
+/collabblock @spam   never accept invitations from these accounts
+```
+
+### How it presses Accept
+
+Instagram's **web client** is the only place the Accept button exists. It
+runs on the same session cookie the bot already keeps, so there is no Page
+to connect, no app to review, no token to rotate and no second login.
+
+The web client registers every operation it can run inside its JavaScript
+bundles, with the id the call needs:
+
+```
+__d("PolarisProfilePostsQuery_instagramRelayOperation",[],(function(a,b,c,d,e,f){
+    e.exports="9310670392322965"}),null)
+```
+
+So `ibot/webapi.py` reads the bundles, finds the operation that accepts the
+invitation, and calls it the way the web client does: a form POST to
+`www/graphql/query` with `doc_id`, `variables`, `fb_dtsg`, `lsd` and the
+friendly name, and the `X-FB-Friendly-Name` and `X-FB-LSD` headers. The ids
+are cached for a day, because they only change when Instagram ships a new
+build.
+
+Nothing is guessed. If the operation cannot be found, the bot says so. To see
+what the account can see — the invitations, the raw message payload and the
+operation names — run the probe. It is read-only:
+
+```
+python3 tools/probe_collab.py
+```
+
+If Instagram renames the operation, pin the new name in the config:
+
+```yaml
+collab:
+  web:
+    accept_operation: "PolarisCollabInviteAcceptMutation"
+    accept_variables:
+      media_id: "{media_id}"
+```
+
+### It starts as a rehearsal
+
+`collab.dry_run` is on by default. The bot reads the invitations, tells you
+what it would do, and changes nothing. Watch the reports for a few days,
+then switch it off:
+
+```yaml
+collab:
+  dry_run: false
+  daily_cap: 5          # accepts per day
+```
+
+Accepting a collaboration puts a post on your profile, so it counts as a
+visible action: it goes through the same caps, the same gap between actions
+and the same daily ceiling as a follow or a like.
+
+---
+
+## Status posts
+
+A status is one line of text — "Shipping today", "Back on Monday" — that
+you want on Instagram without opening the app. The bot draws it onto a card
+and publishes it.
+
+```
+/statuspost Shipping today            # a story
+/statuspost --feed Back on Monday     # a post in the feed
+/statuspost --both Sale is live       # both
+```
+
+The card is 1080x1920 — the shape of a story. The background is the
+template image when one is configured, and a brand gradient when it is not:
+
+```yaml
+status:
+  target: story
+  template: "assets/card.jpg"   # empty means the gradient
+  bg: "#111827"
+  accent: "#f59e0b"
+  footer: "@yourhandle"
+  caption: ""
+```
+
+To post one every morning, use the scheduler:
+
+```yaml
+automations:
+  schedules:
+    - name: morning status
+      kind: status_post
+      schedule: "09:00"
+      params:
+        text: "Shipping today"
+        target: story
+```
+
+Or from a shell:
+
+```bash
+igbot statuspost "Shipping today" --target story
+```
 
 ---
 

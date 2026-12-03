@@ -143,6 +143,36 @@ class Comment:
 
 
 @dataclass
+class CollabInvite:
+    """One pending collaboration invitation.
+
+    An invitation to co-author a post. It is found in the direct inbox
+    — and in the message requests that are waiting for approval. The
+    source says where it was found.
+    """
+
+    media_id: str = ""
+    owner_username: str = ""
+    caption: str = ""
+    media_url: str = ""
+    thread_id: str = ""
+    message_id: str = ""
+    text: str = ""
+    source: str = "dm"
+    pending: bool = False
+    key: str = ""
+
+    @property
+    def handle(self) -> str:
+        return f"@{self.owner_username}" if self.owner_username else "(unknown)"
+
+    @property
+    def where(self) -> str:
+        """A short description of where the invitation came from."""
+        return "a message request" if self.pending else "the inbox"
+
+
+@dataclass
 class SendResult:
     """Outcome of a send attempt."""
 
@@ -304,6 +334,23 @@ class BaseClient:
         raise NotImplementedError
 
     def decline_follow_request(self, username: str) -> bool:
+        raise NotImplementedError
+
+    # ------------------------------------------------------- collaboration
+    def collaboration_invites(self, amount: int = 20) -> list[CollabInvite]:
+        """Every pending collaboration invitation.
+
+        The private API has no endpoint for this, so the invitations are
+        found in the inbox and in the message requests.
+        """
+        raise NotImplementedError
+
+    def accept_collaboration_invite(self, invite: CollabInvite) -> tuple[bool, str]:
+        """Accept one collaboration invitation.
+
+        Returns (ok, note). The note says what actually happened: a real
+        accept, or a message request that was only approved.
+        """
         raise NotImplementedError
 
     # -------------------------------------------------------------- extras

@@ -7,3 +7,17 @@ venv/
 .env
 target/
 Cargo.lock
+
+# The bot's own working files. The state database, the session, the log
+# and the probe reports are all local — they must never be committed.
+state/
+logs/
+probe/
+secrets/
+
+# The Rust engine is built by "make rust" and by the Dockerfile. The
+# binary is never committed.
+bin/igfast
+
+# The test runner's cache.
+.pytest_cache/

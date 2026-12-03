@@ -71,6 +71,8 @@ DEFAULTS: dict[str, Any] = {
             "story_view": {"hourly": 20, "daily": 80},
             "story_like": {"hourly": 20, "daily": 80},
             "story_post": {"hourly": 2, "daily": 6},
+            "collab_accept": {"hourly": 3, "daily": 5},
+            "status_post": {"hourly": 2, "daily": 6},
         },
     },
     "automations": {
@@ -89,6 +91,9 @@ DEFAULTS: dict[str, Any] = {
         "default_note": True,
         "default_welcome": False,
         "default_storypost": False,
+        # Accepting a collaboration invitation puts a post on the profile,
+        # so it is an automatic action like the rest — off until asked.
+        "default_collab": False,
         # The message a new follower gets. {username} and {name} are filled in.
         "welcome_message": "Thanks for following! If you have any questions, just send us a message.",
         # The answer a new comment gets.
@@ -165,6 +170,74 @@ DEFAULTS: dict[str, Any] = {
         "media_file": "",
         "media_url": "",
     },
+    # Collaboration invitations. The automatic acceptance is off by
+    # default and starts as a rehearsal — see collab.dry_run.
+    "collab": {
+        # A rehearsal: the bot reports what it would do and changes
+        # nothing. Switch it off when the reports look right.
+        "dry_run": True,
+        # How many invitations may be accepted in one day.
+        "daily_cap": 5,
+        # Comma-separated usernames. An empty allowlist means everybody;
+        # a name on the blocklist is never accepted.
+        "allowlist": "",
+        "blocklist": "",
+        # How many conversations are read when looking for invitations.
+        "scan_amount": 20,
+        # The scan costs two API calls, so it is not done on every pass.
+        "scan_interval_seconds": 300,
+        # Extra sentences that count as an invitation, on top of the ones
+        # in ibot/invites.py.
+        "invite_patterns": [],
+        # What is sent to the person who invited you, once the
+        # collaboration itself was accepted.
+        "reply_to_inviter": "Thanks for the collaboration invite — accepted! 🙌",
+        # What is sent when only the message request was approved.
+        "reply_to_inviter_pending": "Thanks for the collaboration invite — accepted. Looking forward to it!",
+        # Whether the account owner is told about every invitation.
+        "notify_me": True,
+        # The unofficial web client. It is the only route that presses
+        # the Accept button on the invite card, and it needs nothing
+        # beyond the cookie the bot already has.
+        "web": {
+            "enabled": True,
+            # The operation that accepts the invitation. Empty means
+            # "find it in the bundles" — Instagram renames it now and
+            # then, and the bundles always carry the current name.
+            "accept_operation": "",
+            # The variables that operation takes. The probe tool
+            # (tools/probe_collab.py) records a real request, so this
+            # can be pinned against what Instagram actually sends.
+            "accept_variables": {"media_id": "{media_id}"},
+            # Where the discovered operation ids are kept.
+            "doc_id_cache": "state/web_docids.json",
+            # How many bundles are read when the ids are looked for.
+            "bundles": 60,
+            "timeout": 20,
+        },
+    },
+    # Status posts: a line of text drawn onto a card and published.
+    "status": {
+        # story, feed or both.
+        "target": "story",
+        # The caption that goes with the card.
+        "caption": "",
+        # A background image for the card. Empty means the gradient.
+        "template": "",
+        # A font file. Empty means the one Pillow ships.
+        "font": "",
+        "bg": "#111827",
+        "bg2": "#1f2937",
+        "fg": "#ffffff",
+        "accent": "#f59e0b",
+        # Printed along the bottom of the card.
+        "footer": "",
+        "width": 1080,
+        "height": 1920,
+        "max_font_size": 92,
+        "min_font_size": 28,
+        "folder": "state/status",
+    },
     "logging": {
         "level": "INFO",
         "file": "logs/igbot.log",
@@ -209,6 +282,9 @@ def _apply_env(cfg: dict) -> dict:
         "IGBOT_KEEPALIVE_ENABLED": ("keepalive", "enabled"),
         "IGBOT_LOG_LEVEL": ("logging", "level"),
         "IGBOT_LOG_FILE": ("logging", "file"),
+        "IGBOT_COLLAB_DRY_RUN": ("collab", "dry_run"),
+        "IGBOT_COLLAB_CAP": ("collab", "daily_cap"),
+        "IGBOT_STATUS_TARGET": ("status", "target"),
     }
     for var, path in mapping.items():
         if var not in env:

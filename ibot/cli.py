@@ -18,6 +18,7 @@ from . import __version__
 from . import log as log_module
 from .ai import AIReplyEngine
 from .client.ig import ApiClient, InstagramError
+from .collab import CollabBot
 from .commands import CommandRouter
 from .config import load as load_config
 from .dm import DMBot
@@ -27,7 +28,9 @@ from .media import MediaBot
 from .realtime import RealtimeBridge
 from .risk import RiskGuard
 from .rules import Rulebook
+from .scheduler import Scheduler
 from .session import LoginError, SessionManager
+from .status import StatusPoster
 from .store import Store
 
 log = log_module.get(__name__)
@@ -300,10 +303,74 @@ def cmd_like(args) -> int:
 def cmd_autopilot(args) -> int:
     cfg, store, guardrails, *_ = _prepare(args)
     session, api = _client(cfg)
-    media = MediaBot(api, cfg, store, guardrails)
+    media = MediaBot(api, cfg, store, guardrails, collab=CollabBot(api, cfg, store, guardrails))
     summary = media.run_once()
     for key, value in summary.items():
         print(f"{key}: {value}")
+    api.close()
+    return 0
+
+
+def cmd_collab(args) -> int:
+    """The collaboration invitations, and one when asked to accept it."""
+    cfg, store, guardrails, *_ = _prepare(args)
+    risk = RiskGuard(cfg, store)
+    session, api = _client(cfg, risk=risk)
+    bot = CollabBot(api, cfg, store, guardrails, risk=risk)
+    invites = bot.pending(force=True)
+    wanted = str(getattr(args, "accept", "") or "")
+
+    if not wanted:
+        if not invites:
+            print("no collaboration invitations are waiting")
+        for number, invite in enumerate(invites, 1):
+            print(f"{number}. @{invite.owner_username} · {invite.where}")
+            if invite.caption:
+                print(f"   📸 {invite.caption[:120]}")
+            if invite.text:
+                print(f"   💬 {invite.text[:120]}")
+        api.close()
+        return 0
+
+    if not invites:
+        print("no collaboration invitations are waiting")
+        api.close()
+        return 1
+
+    invite = None
+    if wanted.isdigit():
+        index = int(wanted) - 1
+        if 0 <= index < len(invites):
+            invite = invites[index]
+    else:
+        name = wanted.lstrip("@").lower()
+        invite = next(
+            (i for i in invites if (i.owner_username or "").lower() == name), None
+        )
+    if invite is None:
+        print(f"there is no invitation '{wanted}'")
+        api.close()
+        return 1
+
+    result = bot.accept(invite, force=True)
+    print(("✅ " if result.ok else "❌ ") + result.detail)
+    api.close()
+    return 0 if result.ok else 1
+
+
+def cmd_statuspost(args) -> int:
+    """Publish a status: a line of text drawn onto a card."""
+    cfg, store, guardrails, *_ = _prepare(args)
+    risk = RiskGuard(cfg, store)
+    session, api = _client(cfg, risk=risk)
+    poster = StatusPoster(api, cfg, store, guardrails, risk=risk)
+    result = poster.publish(args.text, target=str(getattr(args, "target", "") or ""))
+    if result.get("error"):
+        print(f"❌ {result['error']}")
+        api.close()
+        return 1
+    print(f"✅ published: {result.get('story') or result.get('feed')}")
+    print(f"   {result.get('path', '')}")
     api.close()
     return 0
 
@@ -313,7 +380,9 @@ def cmd_watch(args) -> int:
     risk = RiskGuard(cfg, store)
     session, api = _client(cfg, risk=risk)
 
-    media = MediaBot(api, cfg, store, guardrails, risk=risk)
+    collab = CollabBot(api, cfg, store, guardrails, risk=risk)
+    poster = StatusPoster(api, cfg, store, guardrails, risk=risk)
+    media = MediaBot(api, cfg, store, guardrails, risk=risk, collab=collab)
 
     # The push channel. When Instagram delivers a message over the socket
     # the bot answers it straight away instead of waiting for the poll.
@@ -393,6 +462,18 @@ def cmd_watch(args) -> int:
     poll = int(cfg.get("behaviour.poll_seconds", 45) or 45)
     auto_every = int(cfg.get("behaviour.automations_every_seconds", 900) or 900)
 
+    # The scheduler. The schedules in the config file are turned into
+    # queued tasks here — this is what makes "post a status every morning
+    # at nine" actually happen.
+    scheduler = Scheduler(store, cfg)
+    handlers = {
+        "status_post": lambda task: poster.publish(
+            str(task.payload.get("text", "") or ""),
+            target=str(task.payload.get("target", "") or ""),
+        ),
+        "collab_scan": lambda task: collab.run_once(),
+    }
+
     print(f"🤖 watching as @{session.status().username} (every {poll}s, Ctrl-C to stop)")
     last_auto = 0.0
     while not stopping["flag"]:
@@ -423,6 +504,13 @@ def cmd_watch(args) -> int:
                 media.run_once()
             except Exception as exc:  # noqa: BLE001
                 log.warning("the automatic actions failed: %s", exc)
+
+        # The schedules in the config file.
+        try:
+            scheduler.tick_schedules()
+            scheduler.run_due(handlers)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("the scheduled tasks failed: %s", exc)
 
         if args.once:
             break
@@ -645,6 +733,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     autopilot = sub.add_parser("autopilot", help="run the automatic actions once")
     autopilot.set_defaults(func=cmd_autopilot)
+
+    collab = sub.add_parser("collab", help="the collaboration invitations")
+    collab.add_argument("--accept", default="", help="accept this invitation (number or @user)")
+    collab.set_defaults(func=cmd_collab)
+
+    statuspost = sub.add_parser("statuspost", help="publish a status")
+    statuspost.add_argument("text", help="the status")
+    statuspost.add_argument("--target", default="", help="story, feed or both")
+    statuspost.set_defaults(func=cmd_statuspost)
 
     watch = sub.add_parser("watch", help="the 24/7 loop")
     watch.add_argument("--once", action="store_true", help="one pass and exit")

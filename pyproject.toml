@@ -12,6 +12,9 @@ license = { text = "MIT" }
 dependencies = [
     "instagrapi>=3.2.19",
     "PyYAML>=6.0",
+    # The status cards are drawn with Pillow. It comes with instagrapi
+    # anyway, but the bot uses it directly, so it is named here.
+    "Pillow>=10.1",
 ]
 
 [project.optional-dependencies]

@@ -14,6 +14,7 @@ from typing import Any
 
 from .base import (
     BaseClient,
+    CollabInvite,
     Comment,
     Media,
     Message,
@@ -65,6 +66,8 @@ class FakeClient(BaseClient):
         self.approved: list[str] = []
         self.declined: list[str] = []
         self.published: list[tuple[str, str, str]] = []
+        self.collabs: list[CollabInvite] = []
+        self.collabs_accepted: list[str] = []
         self.fail_next: Exception | None = None
 
     # -------------------------------------------------------------- helpers
@@ -368,6 +371,53 @@ class FakeClient(BaseClient):
     def decline_follow_request(self, username: str) -> bool:
         self.declined.append(username)
         return True
+
+    # ------------------------------------------------------- collaboration
+    def add_collaboration_invite(
+        self,
+        username: str,
+        text: str = "",
+        pending: bool = False,
+        thread_id: str = "",
+        media_id: str = "",
+        source: str = "dm",
+        caption: str = "",
+    ) -> CollabInvite:
+        """Put a collaboration invitation on the fake desk."""
+        from ..invites import invite_key
+
+        invite = CollabInvite(
+            media_id=media_id,
+            owner_username=username,
+            caption=caption,
+            thread_id=thread_id,
+            text=text,
+            source=source,
+            pending=pending,
+            key=invite_key(username, media_id, thread_id, text),
+        )
+        self.collabs.append(invite)
+        return invite
+
+    def collaboration_invites(self, amount: int = 20) -> list[CollabInvite]:
+        return list(self.collabs)[:amount]
+
+    def accept_collaboration_invite(self, invite: CollabInvite) -> tuple[bool, str]:
+        """The two accept routes, the way the real client does them."""
+        if invite.pending:
+            self.collabs_accepted.append(invite.owner_username)
+            if invite.thread_id:
+                self.approve_request(invite.thread_id)
+            return True, (
+                "the message request was approved — the Accept button in the app "
+                "still needs one tap"
+            )
+
+        if invite.media_id:
+            self.collabs_accepted.append(invite.owner_username)
+            return True, "accepted through PolarisCollabInviteAcceptMutation"
+
+        return False, "this invitation is not a message request — accept it in the app"
 
     # -------------------------------------------------------------- extras
     def highlights(self, username: str) -> list[dict]:

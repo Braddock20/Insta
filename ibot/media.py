@@ -37,12 +37,15 @@ AUTO_ACTIONS = (
 class MediaBot:
     """Runs the automatic visible actions."""
 
-    def __init__(self, client, cfg, store, guardrails, risk=None):
+    def __init__(self, client, cfg, store, guardrails, risk=None, collab=None):
         self.client = client
         self.cfg = cfg
         self.store = store
         self.guardrails = guardrails
         self.risk = risk
+        # The collaboration bot. It is optional so that the older
+        # callers — the tests, the CLI — keep working unchanged.
+        self.collab = collab
 
     # ------------------------------------------------------------- helpers
     def _enabled(self, name: str, default: bool = False) -> bool:
@@ -522,6 +525,23 @@ class MediaBot:
         log.info("published the story %s (%s)", target.name, pk)
         return 1
 
+    # --------------------------------------------------------- collabs
+    def auto_accept_collaborations(self) -> int:
+        """Accept the collaboration invitations that may be accepted.
+
+        The invitation arrives as a direct message, and accepting it puts
+        a post on the profile — so it goes through the same guardrails as
+        every other visible action.
+        """
+        if self.collab is None:
+            return 0
+        summary = self.collab.run_once()
+        if summary.accepted or summary.failed:
+            log.info("collaborations: %s", summary.summary())
+        for problem in summary.errors:
+            log.warning("collaboration problem: %s", problem)
+        return summary.accepted
+
     # ----------------------------------------------------------------- run
     def run_once(self) -> dict:
         """Run every enabled automatic action once — at the same time.
@@ -541,6 +561,7 @@ class MediaBot:
             "notes_read": 0,
             "notes_liked": 0,
             "unfollowed": 0,
+            "collabs_accepted": 0,
         }
 
         def notes_job() -> tuple[int, int]:
@@ -560,6 +581,7 @@ class MediaBot:
             ("comments_answered", self.auto_answer_comments),
             ("stories_published", self.auto_publish_story),
             ("unfollowed", self.auto_unfollow_nonfollowers),
+            ("collabs_accepted", self.auto_accept_collaborations),
         ]
 
         def run(job: tuple[str, Any]):

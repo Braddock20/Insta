@@ -73,6 +73,8 @@ class CommandRouter:
         self.realtime = realtime
         self.started_at = time.time()
         self._commands: dict[str, tuple[str, Callable[[list[str], Thread], str]]] = {}
+        self._collab = None
+        self._poster = None
         self._register_all()
 
     # ------------------------------------------------------------- plumbing
@@ -295,6 +297,31 @@ class CommandRouter:
         self._register_moderation()
         self._register_discovery()
         self._register_publishing()
+        self._register_collaboration()
+        self._register_status()
+
+    # ------------------------------------------------------- collaborators
+    @property
+    def collab_bot(self):
+        """The collaboration bot, built the first time it is needed."""
+        if self._collab is None:
+            from .collab import CollabBot
+
+            self._collab = CollabBot(
+                self.client, self.cfg, self.store, self.guardrails, risk=self.risk
+            )
+        return self._collab
+
+    @property
+    def poster(self):
+        """The status poster, built the first time it is needed."""
+        if self._poster is None:
+            from .status import StatusPoster
+
+            self._poster = StatusPoster(
+                self.client, self.cfg, self.store, self.guardrails, risk=self.risk
+            )
+        return self._poster
 
     # ----------------------------------------------------------------- meta
     def _register_meta(self) -> None:
@@ -309,7 +336,8 @@ class CommandRouter:
                 ("🕸 The graph", ["scan", "nonfollowers", "fans", "unfollowers"]),
                 ("📝 Notes", ["notes", "note", "notelike"]),
                 ("🛡 Moderation", ["block", "unblock", "muteposts", "unmuteposts", "mutestories", "unmutestories", "archive", "mute", "unmute", "followrequests", "approve", "decline"]),
-                ("🚀 Publishing", ["postphoto", "postvideo", "storypost"]),
+                ("🚀 Publishing", ["postphoto", "postvideo", "storypost", "statuspost"]),
+                ("🤝 Collaborations", ["collab", "collabaccept", "collaballow", "collabblock", "autocollab"]),
                 ("🤖 Automation", ["auto", "autolike", "autoview", "autostory", "autofollow", "autocomment", "autonote", "autowelcome", "autostorypost"]),
                 ("🔒 Safety", ["risk", "quiet", "pause", "resume", "protocol", "protocolprobe", "realtime", "backup"]),
                 ("📊 Limits", ["stats", "caps", "tasks", "cancel"]),
@@ -995,6 +1023,7 @@ class CommandRouter:
             ("note", "autonote", "read the notes that arrive"),
             ("welcome", "autowelcome", "say hello to new followers"),
             ("storypost", "autostorypost", "publish a story from the story folder"),
+            ("collab", "autocollab", "accept the collaboration invitations"),
         ]
 
         @self.register("auto", "show or set the automatic actions: /auto <name> on|off")
@@ -1344,3 +1373,125 @@ class CommandRouter:
             caption = " ".join(args[1:])
             pk = self.client.publish_story(args[0], caption)
             return f"✅ story {pk} published" if pk else "❌ the upload failed"
+
+    # ------------------------------------------------------- collaboration
+    def _collab_list_command(self, key: str, label: str, args: list[str]) -> str:
+        """Show or change the allowlist and the blocklist."""
+        bot = self.collab_bot
+        current = bot.allowlist() if key == "collab.allowlist" else bot.blocklist()
+        if not args or args[0].lower() in ("list", "show"):
+            if not current:
+                return f"the {label} is empty"
+            return f"the {label}: " + ", ".join(f"@{name}" for name in current)
+
+        user = args[0].lstrip("@").lower()
+        if user in current:
+            current = [name for name in current if name != user]
+            action = "off"
+        else:
+            current = current + [user]
+            action = "on"
+        if self.store is not None:
+            self.store.kv_set(key.replace(".", ":"), ",".join(current))
+        return f"✅ @{user} is {action} the {label}"
+
+    def _register_collaboration(self) -> None:
+        @self.register("collab", "the collaboration invitations that are waiting")
+        def _collab(args, thread):
+            bot = self.collab_bot
+            invites = bot.pending(force=True)
+            lines = []
+            if not invites:
+                lines.append("🤝 no collaboration invitations are waiting")
+            else:
+                lines.append(f"🤝 {len(invites)} collaboration invitation(s)")
+                for number, invite in enumerate(invites, 1):
+                    lines.append("")
+                    lines.append(f"{number}. @{invite.owner_username} · via {invite.where}")
+                    if invite.caption:
+                        lines.append(f"   📸 {invite.caption[:100]}")
+                    elif invite.text:
+                        lines.append(f"   💬 {invite.text[:110]}")
+                lines.append("")
+                lines.append("accept one with /collabaccept <number>")
+            lines.append("")
+            cap = bot.daily_cap()
+            used = f"{bot.accepted_today()}/{cap}" if cap else str(bot.accepted_today())
+            lines.append(
+                f"auto-accept: {'ON' if bot.enabled() else 'off'} · "
+                f"rehearsal: {'ON' if bot.dry_run() else 'off'} · "
+                f"accepted today: {used}"
+            )
+            return "\n".join(lines)
+
+        @self.register(
+            "collabaccept", "accept a collaboration invitation: /collabaccept <number>"
+        )
+        def _collabaccept(args, thread):
+            if not args:
+                raise CommandError("which invitation? /collab lists them")
+            bot = self.collab_bot
+            invites = bot.pending(force=True)
+            if not invites:
+                return "🤝 no collaboration invitations are waiting"
+            wanted = args[0]
+            invite = None
+            if wanted.isdigit():
+                index = int(wanted) - 1
+                if 0 <= index < len(invites):
+                    invite = invites[index]
+            else:
+                name = wanted.lstrip("@").lower()
+                invite = next(
+                    (i for i in invites if (i.owner_username or "").lower() == name),
+                    None,
+                )
+            if invite is None:
+                raise CommandError(f"there is no invitation '{wanted}'")
+            result = bot.accept(invite, force=True)
+            if not result.ok:
+                return f"❌ {result.detail}"
+            return f"✅ {result.detail}"
+
+        @self.register(
+            "collaballow",
+            "only accept invitations from these accounts: /collaballow @user",
+        )
+        def _collaballow(args, thread):
+            return self._collab_list_command("collab.allowlist", "allowlist", args)
+
+        @self.register(
+            "collabblock",
+            "never accept invitations from these accounts: /collabblock @user",
+        )
+        def _collabblock(args, thread):
+            return self._collab_list_command("collab.blocklist", "blocklist", args)
+
+    # --------------------------------------------------------------- status
+    def _register_status(self) -> None:
+        @self.register(
+            "statuspost", "publish a status: /statuspost [--story|--feed|--both] <text>"
+        )
+        def _statuspost(args, thread):
+            target = ""
+            words = []
+            for arg in args:
+                flag = arg.lower().lstrip("-")
+                if arg.startswith("-") and flag in ("story", "feed", "both"):
+                    target = flag
+                    continue
+                words.append(arg)
+            text = " ".join(words).strip()
+            if not text:
+                raise CommandError("usage: /statuspost [--story|--feed|--both] <text>")
+            result = self.poster.publish(text, target=target)
+            if result.get("error"):
+                return f"❌ {result['error']}"
+            done = []
+            if result.get("story"):
+                done.append("story")
+            if result.get("feed"):
+                done.append("post")
+            if not done:
+                return "❌ nothing was published"
+            return f"✅ status published as a {' and a '.join(done)}"

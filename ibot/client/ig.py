@@ -28,8 +28,10 @@ from typing import Any, Callable
 
 from .. import log
 from ..bulk import BulkEngine
+from ..invites import extract_media_id, invite_key, looks_like_invite
 from .base import (
     BaseClient,
+    CollabInvite,
     Comment,
     Media,
     Message,
@@ -1010,6 +1012,140 @@ class ApiClient(BaseClient):
                 return bool(self._call(self.cl.user_follow_request_decline, uid))
             except InstagramError:
                 return False
+
+    # ------------------------------------------------------- collaboration
+    def _media_id_for(self, text: str) -> tuple[str, str]:
+        """The post an invitation points at: the numeric id and its link.
+
+        An invitation usually carries a short link — /p/Cxyz123/ — while
+        the accept operation wants the numeric id. The private API turns
+        one into the other, so the link is resolved here.
+        """
+        found = extract_media_id(text)
+        if not found:
+            return "", ""
+        if found.isdigit():
+            return found, ""
+        try:
+            pk = self._call(self.cl.media_pk_from_code, found)
+            return str(pk), f"https://www.instagram.com/p/{found}/"
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not resolve the shortcode %s: %s", found, exc)
+            return "", f"https://www.instagram.com/p/{found}/"
+
+    def collaboration_invites(self, amount: int = 20) -> list[CollabInvite]:
+        """Every pending collaboration invitation.
+
+        The private API has no endpoint for this, so the invitations are
+        found the way a person finds them: in the inbox, and in the message
+        requests that are waiting for approval.
+        """
+        extra = []
+        if self.cfg is not None:
+            raw = self.cfg.get("collab.invite_patterns", []) or []
+            extra = list(raw) if isinstance(raw, (list, tuple)) else []
+
+        found: list[CollabInvite] = []
+        seen: set[str] = set()
+
+        for fetch, pending in (
+            (lambda: self.pending_threads(amount=amount), True),
+            (lambda: self.threads(amount=amount), False),
+        ):
+            try:
+                threads = fetch() or []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not read the inbox for invitations: %s", exc)
+                continue
+            for thread in threads:
+                for msg in thread.messages:
+                    if msg.is_self or (msg.user_id and msg.user_id == self.own_user_id):
+                        continue
+                    if not looks_like_invite(msg.text, msg.item_type, extra):
+                        continue
+                    username = msg.username or thread.peer
+                    media_id, media_url = self._media_id_for(msg.text)
+                    key = invite_key(username, media_id, thread.id, msg.text)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    found.append(
+                        CollabInvite(
+                            media_id=media_id,
+                            owner_username=username,
+                            media_url=media_url,
+                            thread_id=thread.id,
+                            message_id=msg.id,
+                            text=msg.text,
+                            source="dm",
+                            pending=pending,
+                            key=key,
+                        )
+                    )
+
+        return found
+
+    def web_client(self):
+        """The web GraphQL client, built from this session.
+
+        The mobile session already carries the cookies the web app wants,
+        so the web client needs nothing else — no Facebook Page, no
+        token, no second login.
+        """
+        from ..webapi import WebGraphQL
+
+        return WebGraphQL.from_client(self.cl, self.cfg)
+
+    def accept_collaboration_invite(self, invite: CollabInvite) -> tuple[bool, str]:
+        """Press Accept, wherever it can be pressed.
+
+        The order is the order of the app: the message request is
+        approved first, because the invite card cannot be opened before
+        that. Then the Accept button itself — and the web client is the
+        only route to it, because Instagram publishes no private
+        endpoint for it.
+        """
+        note = ""
+
+        if getattr(invite, "pending", False) and getattr(invite, "thread_id", ""):
+            if not self.approve_request(invite.thread_id):
+                return False, "the message request was not approved"
+            note = "the message request was approved"
+
+        try:
+            web = self.web_client()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not build the web client: %s", exc)
+            web = None
+
+        if web is not None and web.ready:
+            if not invite.media_id:
+                tail = "the post id was not in the message, so the Accept button still needs one tap in the app"
+                return (True, note + " — " + tail) if note else (False, tail)
+            try:
+                ok, web_note = web.accept_collaboration(
+                    invite.media_id,
+                    invite.thread_id,
+                    operation=str(
+                        self.cfg.get("collab.web.accept_operation", "") or ""
+                    )
+                    if self.cfg is not None
+                    else "",
+                    variables=(
+                        self.cfg.get("collab.web.accept_variables", None) or None
+                    )
+                    if self.cfg is not None
+                    else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                ok, web_note = False, str(exc)
+            if ok:
+                return True, web_note
+            return False, (note + "; " if note else "") + web_note
+
+        if note:
+            return True, note + " — the Accept button in the app still needs one tap"
+        return False, "this invitation is not a message request — accept it in the app"
 
     # -------------------------------------------------------------- extras
     def highlights(self, username: str) -> list[dict]:

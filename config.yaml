@@ -139,6 +139,8 @@ behaviour:
     story_view:      { hourly: 200, daily: 1500 }
     story_like:      { hourly: 200, daily: 1500 }
     story_post:      { hourly: 4,   daily: 12 }
+    collab_accept:   { hourly: 5,   daily: 15 }
+    status_post:     { hourly: 4,   daily: 12 }
 
 automations:
   enabled: true
@@ -154,6 +156,7 @@ automations:
   default_welcome: false  # say hello to new followers
   default_storypost: false  # publish a story from the story folder
   default_unfollow: false # remove the accounts that do not follow back
+  default_collab: false  # accept the collaboration invitations
 
   # Put a heart on every note that is in the inbox.
   like_notes: false
@@ -172,11 +175,15 @@ automations:
   story_caption: ""
 
   # Recurring work. "09:00" is every day at 09:00; "every 30m" is every half
-  # hour. The kind is any task kind.
+  # hour. The kind is a task kind: "status_post" publishes a status, and
+  # "collab_scan" looks at the collaboration invitations.
   schedules: []
-    # - name: morning_stories
-    #   kind: auto:view
+    # - name: morning status
+    #   kind: status_post
     #   schedule: "09:00"
+    #   params:
+    #     text: "Shipping today"
+    #     target: story
 
 # The risk controls. These are the rules that keep the account from looking
 # automated — and they are the reason it does not get restricted.
@@ -285,6 +292,95 @@ publishing:
   caption_file: ""
   media_file: ""
   media_url: ""
+
+# Collaboration invitations — the requests to co-author somebody's post.
+collab:
+  # A rehearsal: the bot reports what it would do and changes nothing.
+  # Watch the reports for a few days, then switch this off.
+  dry_run: true
+
+  # How many invitations may be accepted in one day.
+  daily_cap: 5
+
+  # Comma-separated usernames. An empty allowlist means everybody; a name
+  # on the blocklist is never accepted. /collaballow and /collabblock
+  # change the lists at runtime.
+  allowlist: ""
+  blocklist: ""
+
+  # How many conversations are read when looking for invitations.
+  scan_amount: 20
+
+  # The scan costs two API calls, so it is not done on every pass. The
+  # automatic pass runs often; this keeps it from eating the request
+  # budget. /collab always reads the list fresh.
+  scan_interval_seconds: 300
+
+  # Extra sentences that count as an invitation, on top of the built-in ones.
+  invite_patterns: []
+
+  # What the person who invited you gets, once the collaboration was
+  # accepted. {username} and {name} are replaced.
+  reply_to_inviter: "Thanks for the collaboration invite — accepted! 🙌"
+
+  # What they get when only the message request was approved.
+  reply_to_inviter_pending: "Thanks for the collaboration invite — accepted. Looking forward to it!"
+
+  # Whether the account owner is told about every invitation.
+  notify_me: true
+
+  # The unofficial web client — no Facebook Page, no token, no second
+  # login. It runs on the same session cookie the bot already has, and it
+  # is the only route that presses the Accept button on the invite card.
+  web:
+    enabled: true
+
+    # The operation that accepts the invitation. Empty means "find it in
+    # the bundles" — Instagram renames it now and then, and the bundles
+    # always carry the current name.
+    accept_operation: ""
+
+    # The variables that operation takes. Run the probe to see what
+    # Instagram really sends, then pin it here.
+    accept_variables:
+      media_id: "{media_id}"
+
+    # Where the discovered operation ids are kept, and how many bundles
+    # are read when they are looked for.
+    doc_id_cache: "state/web_docids.json"
+    bundles: 60
+    timeout: 20
+
+# Status posts — a line of text drawn onto a card and published.
+status:
+  # story, feed or both.
+  target: story
+
+  # The caption that goes with the card.
+  caption: ""
+
+  # A background image for the card. Empty means the gradient below.
+  template: ""
+
+  # A font file. Empty means the one Pillow ships. Emoji need a font that
+  # has them.
+  font: ""
+
+  bg: "#111827"
+  bg2: "#1f2937"
+  fg: "#ffffff"
+  accent: "#f59e0b"
+
+  # Printed along the bottom of the card.
+  footer: ""
+
+  width: 1080
+  height: 1920
+  max_font_size: 92
+  min_font_size: 28
+
+  # Where the cards are written. Relative to the project folder.
+  folder: "state/status"
 
 logging:
   level: "INFO"

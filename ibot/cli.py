@@ -65,6 +65,24 @@ def _client(cfg, risk=None) -> tuple:
     return session, api
 
 
+def _api_port(cfg, override: int | None = None) -> int:
+    """The port the control API listens on.
+
+    A platform that assigns the port hands it over in ``PORT``. Render
+    does, and its health check probes that port — so the bot has to
+    listen there, not on the number in the config file.
+    """
+    if override:
+        return int(override)
+    env = (os.environ.get("PORT") or "").strip()
+    if env.isdigit():
+        return int(env)
+    try:
+        return int(cfg.get("api.port", 8000) or 8000)
+    except (TypeError, ValueError):
+        return 8000
+
+
 def _short(text: str, size: int = 70) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= size else text[: size - 1] + "…"
@@ -384,7 +402,7 @@ def cmd_watch(args) -> int:
     if bool(cfg.get("api.enabled", False)):
         from .api import APIContext, serve, token_from_env
 
-        port = int(cfg.get("api.port", 8000) or 8000)
+        port = _api_port(cfg)
         ctx = APIContext(
             cfg=cfg,
             store=store,
@@ -401,7 +419,7 @@ def cmd_watch(args) -> int:
         print(f"🌐 the control API is listening on port {port}")
 
     if bool(cfg.get("keepalive.enabled", False)):
-        port = int(cfg.get("api.port", 8000) or 8000)
+        port = _api_port(cfg)
         host = cfg.get("keepalive.host", "127.0.0.1")
         url = str(cfg.get("keepalive.url", "") or "")
         if not url:
@@ -486,7 +504,7 @@ def cmd_serve(args) -> int:
 
     cfg, store, guardrails, *_ = _prepare(args)
     session = SessionManager(cfg)
-    port = int(args.port or cfg.get("api.port", 8000) or 8000)
+    port = _api_port(cfg, override=args.port)
     token = token_from_env()
 
     ctx = APIContext(

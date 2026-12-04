@@ -530,7 +530,7 @@ class CommandRouter:
         def _help(args, thread):
             groups = [
                 ("⚡ Basics", ["help", "whoami", "status", "health", "relogin", "ping", "uptime", "about", "version", "engine"]),
-                ("💬 Inbox", ["inbox", "threads", "unread", "last", "requests", "accept", "acceptall", "reply", "send", "react", "clear", "dms", "dmsearch"]),
+                ("💬 Inbox", ["inbox", "threads", "unread", "last", "requests", "accept", "acceptall", "collab", "collaball", "reply", "send", "react", "clear", "dms", "dmsearch"]),
                 ("📸 Stories", ["stories", "storyview", "storylike", "storiesall", "viewall", "storyreply", "viewers", "highlights"]),
                 ("🖼 Posts", ["post", "like", "unlike", "comments", "comment", "feed", "reels"]),
                 ("👥 People", ["profile", "follow", "unfollow", "followers", "following", "followback", "mutuals", "search"]),
@@ -729,6 +729,37 @@ class CommandRouter:
                 except Exception:  # noqa: BLE001
                     continue
             return f"✅ accepted {done} of {len(pending)} request(s)"
+
+        @self.register("collaball", "accept every collaboration request now")
+        def _collaball(args, thread):
+            """The same thing as /acceptall, under the name it is asked for."""
+            return self.run("/acceptall", thread)
+
+        @self.register("collab", "the collaboration requests and what the desk is doing")
+        def _collab(args, thread):
+            """What the desk sees, and what it has done."""
+            if self.desk is None:
+                return "the request desk is not attached"
+            health = self.desk.health()
+            lines = [
+                f"auto-accept : {'on' if health['enabled'] else 'off'}",
+                f"every       : {health['every_seconds']:.0f}s",
+                f"accepted    : {health['accepted_this_hour']} this hour",
+                f"filter      : {'collab only' if health['only_collab'] else 'every request'}"
+                + (", followers only" if health["following_only"] else ""),
+            ]
+            if health.get("detail"):
+                lines.append(health["detail"])
+            pending = self.client.pending_threads(amount=20)
+            if pending:
+                lines.append(f"waiting     : {len(pending)}")
+                lines += [
+                    f"  {t.peer}: {self._short(t.messages[0].text if t.messages else '', 60)}"
+                    for t in pending[:10]
+                ]
+            else:
+                lines.append("waiting     : nothing")
+            return "\n".join(lines)
 
         @self.register("reply", "reply to this conversation: /reply <text>")
         def _reply(args, thread):

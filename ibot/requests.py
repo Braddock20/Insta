@@ -72,6 +72,8 @@ class DeskResult:
     failed: int = 0
     names: list[str] = field(default_factory=list)
     detail: str = ""
+    # True when the pass was skipped because the session is gone.
+    session_dead: bool = False
 
     def summary(self) -> str:
         return (
@@ -91,6 +93,7 @@ class RequestDesk:
         risk=None,
         notify: Callable[[str, str], None] | None = None,
         owner_thread_id: str = "",
+        session_state: Callable[[], bool] | None = None,
     ):
         self.client = client
         self.cfg = cfg
@@ -98,6 +101,9 @@ class RequestDesk:
         self.risk = risk
         self.notify = notify
         self.owner_thread_id = owner_thread_id
+        # Says whether the Instagram session is still good. A desk that
+        # keeps asking a revoked session only looks like an attack.
+        self.session_state = session_state
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -149,6 +155,20 @@ class RequestDesk:
         return max(self.gap_min, self._num("requests.gap_max", 12))
 
     @property
+    def dead_backoff_seconds(self) -> float:
+        """How long the desk waits after the session was revoked."""
+        return max(30.0, self._num("requests.dead_session_backoff_seconds", 300))
+
+    @property
+    def session_alive(self) -> bool:
+        if self.session_state is None:
+            return True
+        try:
+            return bool(self.session_state())
+        except Exception:  # noqa: BLE001
+            return True
+
+    @property
     def keywords(self) -> list[str]:
         raw = self.cfg.get("requests.collab_keywords", None)
         if isinstance(raw, (list, tuple)) and raw:
@@ -182,7 +202,12 @@ class RequestDesk:
             except Exception as exc:  # noqa: BLE001
                 log.warning("the request desk failed: %s", exc)
             # The wait is jittered so the desk never looks metronomic.
-            self._stop.wait(self.every_seconds * random.uniform(0.85, 1.15))
+            wait = self.every_seconds * random.uniform(0.85, 1.15)
+            if self.last is not None and self.last.session_dead:
+                # A dead session is not going to answer. Asking every
+                # twenty seconds only makes the account look worse.
+                wait = max(wait, self.dead_backoff_seconds)
+            self._stop.wait(wait)
 
     # ------------------------------------------------------------- deciding
     def _already_accepted(self, thread_id: str) -> bool:
@@ -237,6 +262,15 @@ class RequestDesk:
 
         if not self.enabled:
             result.detail = "the desk is off"
+            return result
+
+        if not self.session_alive:
+            # The session was revoked. The requests inbox cannot be read
+            # and every attempt would only look like an attack, so the
+            # desk waits for a new cookie instead of asking.
+            result.session_dead = True
+            result.detail = "the session is gone — the desk is waiting for a new cookie"
+            log.info("%s", result.detail)
             return result
 
         if self.risk is not None:
@@ -387,6 +421,7 @@ class RequestDesk:
             "every_seconds": self.every_seconds,
             "max_per_hour": self.max_per_hour,
             "accepted_this_hour": self._accepted_this_hour(),
+            "session_alive": self.session_alive,
             "last": self.last.summary() if self.last else "",
             "detail": self.last.detail if self.last else "",
         }

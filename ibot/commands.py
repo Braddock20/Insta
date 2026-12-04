@@ -577,6 +577,8 @@ class CommandRouter:
             if self.session is not None:
                 st = self.session.status()
                 lines.append(f"session: {'ok' if st.ok else 'down'} ({st.mode}) as @{st.username}")
+                if getattr(st, "dead", False):
+                    lines.append(f"🔒 the session was revoked — {st.detail}")
             if self.guardrails is not None:
                 s = self.guardrails.stats()
                 lines.append(
@@ -594,7 +596,10 @@ class CommandRouter:
         @self.register("health", "check the session and the API round trip")
         def _health(args, thread):
             start = time.time()
-            data = self.client.health()
+            try:
+                data = self.client.health()
+            except Exception as exc:  # noqa: BLE001
+                return f"🔒 the session is gone: {exc}"
             ms = int((time.time() - start) * 1000)
             data["latency_ms"] = ms
             return "✅ " + " · ".join(f"{k}: {v}" for k, v in data.items() if v)
@@ -603,14 +608,25 @@ class CommandRouter:
         def _relogin(args, thread):
             if self.session is None:
                 raise CommandError("no session manager is attached")
-            self.session.rebuild()
+            api = self.session.rebuild()
+            # A rebuild makes a new client. Everything that holds one has
+            # to be given the new one, or the bot keeps talking to the
+            # dead session.
+            self.client = api
+            if self.media is not None:
+                self.media.client = api
+            if self.desk is not None:
+                self.desk.client = api
             st = self.session.status()
             return f"✅ session rebuilt as @{st.username} ({st.mode})"
 
         @self.register("ping", "how long Instagram takes to answer")
         def _ping(args, thread):
             start = time.time()
-            self.client.whoami()
+            try:
+                self.client.whoami()
+            except Exception as exc:  # noqa: BLE001
+                return f"🔒 no answer from Instagram: {exc}"
             ms = int((time.time() - start) * 1000)
             return f"🏓 {ms} ms"
 
@@ -689,7 +705,15 @@ class CommandRouter:
                 )
                 if health.get("detail"):
                     lines.append(health["detail"])
-            pending = self.client.pending_threads(amount=20)
+                if health.get("session_alive") is False:
+                    lines.append("🔒 the Instagram session is gone — a new cookie is needed")
+            try:
+                pending = self.client.pending_threads(amount=20)
+            except Exception as exc:  # noqa: BLE001
+                # A revoked session cannot read the inbox. Say that
+                # plainly instead of answering with a stack trace.
+                lines.append(f"the requests inbox could not be read: {exc}")
+                return "\n".join(lines)
             if not pending:
                 lines.append("no message requests")
                 return "\n".join(lines)

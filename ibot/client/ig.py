@@ -93,19 +93,22 @@ class InstagramError(RuntimeError):
 
 
 def _is_reauth_error(exc: Exception) -> bool:
-    """True when the exception means 'this session is dead, log in again'."""
+    """True when the exception means 'this session is dead, log in again'.
+
+    A rate limit and a refused post are *not* a dead session: the cookie
+    is still good there. The bot has to slow down for those, not go to
+    sleep waiting for a cookie that would not help.
+    """
     name = type(exc).__name__
     if name in {
         "LoginRequired",
         "ClientLoginRequired",
         "ClientUnauthorizedError",
         "ReloginAttemptExceeded",
-        "PleaseWaitFewMinutes",
-        "ClientForbiddenError",
     }:
         return True
     text = str(exc).lower()
-    return "login required" in text or "not logged in" in text or "checkpoint" in text
+    return "login required" in text or "not logged in" in text
 
 
 class ApiClient(BaseClient):
@@ -120,6 +123,9 @@ class ApiClient(BaseClient):
         # Optional risk guard. When it is attached, every call goes through
         # the budget check and every failure is looked at.
         self.risk = None
+        # Called when Instagram says the session is gone. The session
+        # manager uses it to stop the whole bot from asking.
+        self.on_session_expired: Callable[[str], None] | None = None
         # The bulk engine — the part that can walk a whole follower list.
         self.bulk = BulkEngine(cfg, self)
         # Visible actions are serialised. Reads run in parallel; writes do
@@ -145,12 +151,23 @@ class ApiClient(BaseClient):
             if self.risk is not None:
                 self.risk.note_failure(exc)
             if _is_reauth_error(exc):
+                reason = f"session expired: {type(exc).__name__}: {exc}"
+                self._session_expired(reason)
                 raise InstagramError(
-                    f"session expired: {type(exc).__name__}: {exc}",
+                    reason,
                     needs_reauth=True,
                     kind="auth",
                 ) from exc
             raise InstagramError(f"{type(exc).__name__}: {exc}", kind="api") from exc
+
+    def _session_expired(self, reason: str) -> None:
+        """Tell the session layer that this session is gone."""
+        if self.on_session_expired is None:
+            return
+        try:
+            self.on_session_expired(reason)
+        except Exception:  # noqa: BLE001 - the notice must never break a call
+            pass
 
     @property
     def own_user_id(self) -> str:

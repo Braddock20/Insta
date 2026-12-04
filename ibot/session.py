@@ -60,6 +60,9 @@ class SessionStatus:
     detail: str = ""
     last_login: float = 0.0
     device_id: str = ""
+    # True when Instagram revoked the session and a new cookie is needed.
+    dead: bool = False
+    dead_since: float = 0.0
     extra: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -71,6 +74,8 @@ class SessionStatus:
             "detail": self.detail,
             "last_login": self.last_login,
             "device_id": self.device_id,
+            "dead": self.dead,
+            "dead_since": self.dead_since,
             **self.extra,
         }
 
@@ -85,6 +90,15 @@ class SessionManager:
         self._status = SessionStatus()
         self._last_attempt = 0.0
         self._min_retry_gap = 30.0
+        # Instagram revokes a session without warning. When that happens
+        # the bot has to stop asking: a revoked session that keeps trying
+        # looks like an attack, and every call fails anyway.
+        self._dead = False
+        self._dead_since = 0.0
+        self._dead_reason = ""
+        # The risk guard is attached to every client this manager builds,
+        # so a rebuilt session does not lose its budget.
+        self.risk = None
         # The protocol layer owns the app identity — the app id, the app
         # version and the device the account is seen as.
         from .protocol import ProtocolManager
@@ -195,6 +209,7 @@ class SessionManager:
         if sid:
             try:
                 client.login_by_sessionid(sid)
+                self.mark_alive()
                 self._status = SessionStatus(
                     ok=True,
                     mode=MODE_SESSIONID,
@@ -206,10 +221,11 @@ class SessionManager:
                 )
                 self._save_settings(client)
                 self._client = client
-                self._api = ApiClient(client, self.cfg)
+                self._api = self._wrap(client)
                 log.info("logged in as %s via session cookie", client.username)
                 return self._api
             except Exception as exc:  # noqa: BLE001
+                self.mark_dead(f"the session cookie was refused: {exc}")
                 log.warning("session cookie login failed: %s", exc)
 
         username = str(self.cfg.get("account.username", "") or "")
@@ -217,6 +233,7 @@ class SessionManager:
         if username and password:
             try:
                 client.login(username, password)
+                self.mark_alive()
                 self._status = SessionStatus(
                     ok=True,
                     mode=MODE_PASSWORD,
@@ -228,10 +245,11 @@ class SessionManager:
                 )
                 self._save_settings(client)
                 self._client = client
-                self._api = ApiClient(client, self.cfg)
+                self._api = self._wrap(client)
                 log.info("logged in as %s via password", client.username)
                 return self._api
             except Exception as exc:  # noqa: BLE001
+                self.mark_dead(f"the password was refused: {exc}")
                 raise LoginError(
                     f"password login failed for @{username}: {type(exc).__name__}: {exc}. "
                     "Instagram may be asking for a verification code — use the session "
@@ -266,6 +284,73 @@ class SessionManager:
         """
         return api
 
+    # ------------------------------------------------------------- liveness
+    @property
+    def alive(self) -> bool:
+        """True while the session can still talk to Instagram."""
+        return not self._dead
+
+    @property
+    def dead(self) -> bool:
+        return self._dead
+
+    def mark_dead(self, reason: str = "") -> None:
+        """Record that Instagram revoked the session.
+
+        Every part of the bot asks the session before it makes a call, so
+        one revoked cookie stops the whole bot instead of producing a
+        stream of failures that Instagram reads as an attack.
+        """
+        reason = str(reason or "").strip() or "the session expired — a new cookie is needed"
+        if not self._dead:
+            self._dead_since = time.time()
+            log.error("the session is gone: %s", reason)
+        self._dead = True
+        self._dead_reason = reason
+        self._status.ok = False
+        self._status.dead = True
+        self._status.dead_since = self._dead_since
+        self._status.detail = reason
+
+    def verify(self) -> bool:
+        """Ask Instagram whether the session really works.
+
+        Logging in can succeed with a cookie Instagram has already
+        revoked: the login call only reads the cookie, so it still
+        answers and still names the account. The inbox does not. So a
+        session is only believed after a call that needs a logged-in
+        account.
+        """
+        api = self._api
+        if api is None:
+            return False
+        try:
+            api.pending_threads(amount=1)
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "needs_reauth", False):
+                self.mark_dead(f"the session does not work: {exc}")
+                return False
+            log.warning("could not check the session: %s", exc)
+            return True
+        return True
+
+    def mark_alive(self) -> None:
+        """The session works again — a new cookie was put in place."""
+        if self._dead:
+            log.info("the session is back")
+        self._dead = False
+        self._dead_reason = ""
+        self._status.dead = False
+        self._status.dead_since = 0.0
+
+    def _wrap(self, client) -> ApiClient:
+        """Put the client in an ApiClient that watches for a revoked session."""
+        api = ApiClient(client, self.cfg)
+        api.on_session_expired = self.mark_dead
+        if self.risk is not None:
+            api.risk = self.risk
+        return api
+
     def status(self) -> SessionStatus:
         return self._status
 
@@ -276,6 +361,12 @@ class SessionManager:
         data["has_session_cookie"] = bool(self._sessionid())
         data["settings_file"] = str(self.settings_path)
         data["settings_present"] = self.settings_path.exists()
+        data["dead"] = self._dead
+        data["dead_since"] = self._dead_since
+        data["needs_new_cookie"] = self._dead
+        if self._dead:
+            data["ok"] = False
+            data["detail"] = self._dead_reason or status.detail
         return data
 
     def close(self) -> None:

@@ -25,6 +25,11 @@ session:
   # stops Instagram from seeing a new device on every restart.
   settings_file: "state/session.json"
 
+  # When Instagram revokes the session, the bot waits this long before it
+  # tries to log in again. Asking every minute only makes the account
+  # look like it is attacking Instagram.
+  dead_retry_gap_seconds: 300
+
 network:
   # Only needed when the account is used from a country Instagram does not
   # expect. Example: "http://user:pass@host:port".
@@ -151,6 +156,10 @@ requests:
 
   # How many requests may be accepted in one hour.
   max_per_hour: 20
+
+  # When the session is gone, the desk waits this long before it tries
+  # again instead of asking every twenty seconds.
+  dead_session_backoff_seconds: 300
 
   # How many requests are read per pass.
   amount: 20

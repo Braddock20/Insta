@@ -48,6 +48,9 @@ class PollResult:
     failed: int = 0
     skipped: int = 0
     commands: int = 0
+    # True when the session itself is gone — not a rate limit, not a
+    # refusal, but "log in again". The watch loop has to know.
+    needs_reauth: bool = False
     errors: list[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -198,7 +201,14 @@ class DMBot:
             threads = self._threads()
         except Exception as exc:  # noqa: BLE001
             result.errors.append(f"inbox: {exc}")
-            log.error("could not read the inbox: %s", exc)
+            result.needs_reauth = bool(getattr(exc, "needs_reauth", False))
+            if result.needs_reauth:
+                log.error(
+                    "the session is gone (%s) — the bot will wait for a new one",
+                    exc,
+                )
+            else:
+                log.error("could not read the inbox: %s", exc)
             return result
 
         result.threads_seen = len(threads)

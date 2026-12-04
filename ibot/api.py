@@ -214,11 +214,22 @@ class _Handler(BaseHTTPRequestHandler):
                 session = ctx.session_state() or {}
             except Exception as exc:  # pragma: no cover - defensive
                 session = {"error": str(exc)}
-        return {
-            "ok": True,
+        # The endpoint always answers 200 — a revoked Instagram session
+        # is not a broken container, and a restart loop would only make
+        # the account look worse. The body says the truth instead.
+        alive = bool(session.get("ok", True)) and not bool(session.get("dead", False))
+        body = {
+            "ok": alive,
             "uptime_seconds": int(time.time() - (ctx.started_at if ctx else time.time())),
             "session": session,
         }
+        if not alive:
+            body["needs_new_cookie"] = True
+            body["hint"] = (
+                "the Instagram session is gone — put a fresh sessionid in "
+                "IGBOT_SESSIONID and restart the service"
+            )
+        return body
 
     def _stats(self) -> dict:
         ctx = self.ctx

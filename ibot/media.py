@@ -37,12 +37,23 @@ AUTO_ACTIONS = (
 class MediaBot:
     """Runs the automatic visible actions."""
 
-    def __init__(self, client, cfg, store, guardrails, risk=None):
+    def __init__(self, client, cfg, store, guardrails, risk=None, session_state=None):
         self.client = client
         self.cfg = cfg
         self.store = store
         self.guardrails = guardrails
         self.risk = risk
+        # Says whether the Instagram session is still good. The automatic
+        # actions pause when it is not.
+        self.session_state = session_state
+
+    def _session_alive(self) -> bool:
+        if self.session_state is None:
+            return True
+        try:
+            return bool(self.session_state())
+        except Exception:  # noqa: BLE001
+            return True
 
     # ------------------------------------------------------------- helpers
     def _enabled(self, name: str, default: bool = False) -> bool:
@@ -567,6 +578,12 @@ class MediaBot:
         them one after the other. That was the second reason the bot felt
         slow: every pass did its work in a queue.
         """
+        if not self._session_alive():
+            # The session was revoked: every read and every like would
+            # fail, and the failures are what Instagram takes as abuse.
+            log.warning("the automatic actions are paused — the session is gone")
+            return {"paused": "the session is gone — a new cookie is needed"}
+
         summary = {
             "stories_viewed": 0,
             "stories_liked": 0,

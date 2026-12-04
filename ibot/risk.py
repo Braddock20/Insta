@@ -220,7 +220,11 @@ class RiskGuard:
     def note_failure(self, exc: Exception) -> None:
         """Look at a failed call and decide whether it is a warning or a stop."""
         text = f"{type(exc).__name__}: {exc}".lower()
-        if "please wait" in text or "429" in text or "rate limit" in text:
+        if "login required" in text or "session expired" in text or "login_required" in text:
+            # The session is gone. Nothing visible should happen until it
+            # is back, and the bot must not keep asking.
+            self.enter_safe_mode("the session expired — a new cookie is needed")
+        elif "please wait" in text or "429" in text or "rate limit" in text:
             self.enter_safe_mode("Instagram asked the bot to slow down")
         elif "challenge" in text or "checkpoint" in text or "suspicious" in text:
             self.enter_safe_mode(

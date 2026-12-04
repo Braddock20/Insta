@@ -59,6 +59,9 @@ def _prepare(args) -> tuple:
 def _client(cfg, risk=None) -> tuple:
     """Open a session and return ``(session, api_client)``."""
     session = SessionManager(cfg)
+    # The guard is attached before the first client is built, so a
+    # rebuilt session keeps its budget as well.
+    session.risk = risk
     api = session.open()
     if risk is not None:
         api.risk = risk
@@ -81,6 +84,26 @@ def _api_port(cfg, override: int | None = None) -> int:
         return int(cfg.get("api.port", 8000) or 8000)
     except (TypeError, ValueError):
         return 8000
+
+
+def _rebuild(risk=None) -> bool:
+    """Try to build the session again. True when it worked."""
+    session = _session_holder.get("session")
+    if session is None:
+        return False
+    try:
+        session.rebuild()
+    except LoginError as exc:
+        log.error("could not log in again: %s", exc)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        log.error("could not log in again: %s", exc)
+        return False
+    print("🔄 the session is back")
+    return True
+
+
+_session_holder: dict = {}
 
 
 def _short(text: str, size: int = 70) -> str:
@@ -332,8 +355,13 @@ def cmd_watch(args) -> int:
     cfg, store, guardrails, rulebook, ai = _prepare(args)
     risk = RiskGuard(cfg, store)
     session, api = _client(cfg, risk=risk)
+    _session_holder["session"] = session
+    # A revoked cookie can still log in — the login call only reads the
+    # cookie. One real call says whether the session works at all.
+    if not session.verify():
+        print("🔒 the session does not work — the bot is waiting for a fresh cookie")
 
-    media = MediaBot(api, cfg, store, guardrails, risk=risk)
+    media = MediaBot(api, cfg, store, guardrails, risk=risk, session_state=lambda: session.alive)
 
     # The push channel. When Instagram delivers a message over the socket
     # the bot answers it straight away instead of waiting for the poll.
@@ -353,7 +381,7 @@ def cmd_watch(args) -> int:
 
     # The request desk: it accepts message requests (the box where
     # collaboration invites arrive) on its own clock.
-    desk = RequestDesk(api, cfg, store, risk=risk)
+    desk = RequestDesk(api, cfg, store, risk=risk, session_state=lambda: session.alive)
 
     router = CommandRouter(
         api,
@@ -446,34 +474,51 @@ def cmd_watch(args) -> int:
 
     poll = int(cfg.get("behaviour.poll_seconds", 45) or 45)
     auto_every = int(cfg.get("behaviour.automations_every_seconds", 900) or 900)
+    dead_gap = float(cfg.get("session.dead_retry_gap_seconds", 300) or 300)
+
+    def _rewire() -> None:
+        """Point every part of the bot at the client that is alive now."""
+        nonlocal api
+        api = session.client()
+        api.risk = risk
+        bot.client = api
+        router.client = api
+        media.client = api
+        # The desk holds a client of its own, so it needs the new one as
+        # well — otherwise it keeps asking the dead session for the
+        # requests inbox.
+        desk.client = api
 
     print(f"🤖 watching as @{session.status().username} (every {poll}s, Ctrl-C to stop)")
     last_auto = 0.0
     while not stopping["flag"]:
         try:
-            result = bot.poll_once()
-            if result.inbound or result.replied or result.commands:
-                print(f"[{time.strftime('%H:%M:%S')}] {result.summary()}")
+            if session.alive:
+                result = bot.poll_once()
+                if result.inbound or result.replied or result.commands:
+                    print(f"[{time.strftime('%H:%M:%S')}] {result.summary()}")
+                if result.needs_reauth:
+                    session.mark_dead("the inbox said the session expired")
         except InstagramError as exc:
             log.error("poll failed: %s", exc)
             if getattr(exc, "needs_reauth", False):
-                print("🔄 the session expired — logging in again")
-                try:
-                    session.rebuild()
-                    api = session.client()
-                    api.risk = risk
-                    bot.client = api
-                    router.client = api
-                    media.client = api
-                    # The desk holds a client of its own, so it needs the
-                    # new one as well — otherwise it keeps asking the dead
-                    # session for the requests inbox.
-                    desk.client = api
-                except LoginError as rexc:
-                    log.error("could not log in again: %s", rexc)
-                    break
+                session.mark_dead(str(exc))
         except Exception as exc:  # noqa: BLE001
             log.exception("poll failed: %s", exc)
+
+        if not session.alive:
+            # Instagram revoked the session. Nothing works until a new
+            # cookie is in place, so the bot tries to build it again and
+            # then waits — instead of asking the same dead question every
+            # minute.
+            if _rebuild(risk) and session.verify():
+                _rewire()
+            else:
+                print(f"🔒 the session is gone — waiting {int(dead_gap)}s before trying again")
+                if args.once:
+                    break
+                time.sleep(dead_gap)
+                continue
 
         if time.time() - last_auto > auto_every:
             last_auto = time.time()

@@ -9,7 +9,7 @@
 
 account:
   # Your Instagram username. Used for the self test and for the /whoami command.
-  username: "typical_me.11"
+  username: "door2gem"
 
   # Where the session cookie lives. Use "secrets/cookies.txt", or "-" to paste
   # it on stdin. The file may hold a raw Cookie header, a cookies.txt export

@@ -440,6 +440,10 @@ def cmd_watch(args) -> int:
                     bot.client = api
                     router.client = api
                     media.client = api
+                    # The desk holds a client of its own, so it needs the
+                    # new one as well — otherwise it keeps asking the dead
+                    # session for the requests inbox.
+                    desk.client = api
                 except LoginError as rexc:
                     log.error("could not log in again: %s", rexc)
                     break

@@ -389,6 +389,24 @@ class RiskGuard:
             "dedupe_hours": self.dedupe_hours,
         }
 
+    def clear_session_safe_mode(self) -> bool:
+        """Let the bot work again now that the session is back.
+
+        Only a safe mode that was caused by the dead session is cleared:
+        one Instagram asked for — a challenge, a rate limit — still has
+        to be respected.
+        """
+        if not self.state.safe_mode:
+            return False
+        reason = (self.state.safe_reason or "").lower()
+        if "session" not in reason:
+            return False
+        self.state.safe_mode = False
+        self.state.safe_reason = ""
+        self.state.safe_until = 0.0
+        log.info("safe mode is over — the session is back")
+        return True
+
     def reset(self) -> None:
         """Leave safe mode by hand."""
         self.state.safe_mode = False

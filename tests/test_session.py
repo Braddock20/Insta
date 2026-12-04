@@ -14,11 +14,12 @@ import urllib.request
 import pytest
 
 from ibot.api import APIContext, serve
+from ibot.cli import _wait_for_session
 from ibot.client.fake import FakeClient
 from ibot.client.ig import ApiClient, InstagramError
 from ibot.media import MediaBot
 from ibot.requests import RequestDesk
-from ibot.session import SessionManager
+from ibot.session import LoginError, SessionManager
 
 
 class LoginRequired(Exception):
@@ -145,6 +146,72 @@ def test_a_working_session_passes_the_check(manager):
     assert manager.verify() is True
     assert manager.alive
     assert manager.health()["dead"] is False
+
+
+# ------------------------------------------------------- starting up
+def test_the_bot_waits_for_a_cookie_instead_of_dying():
+    """A revoked cookie must not take the container down.
+
+    The old build raised out of the login and the container exited with
+    code 1 — which on a free Render plan reads as an outage.
+    """
+
+    class _Stub:
+        def __init__(self):
+            self.calls = 0
+            self.dead = False
+
+        def open(self):
+            self.calls += 1
+            if self.calls < 3:
+                raise LoginError("no way to authenticate")
+            return "client"
+
+        def mark_dead(self, reason=""):  # noqa: ARG002
+            self.dead = True
+
+    stub = _Stub()
+    stopping = {"flag": False}
+
+    api = _wait_for_session(stub, 0.01, stopping)
+
+    assert api == "client"
+    assert stub.calls == 3
+    assert stub.dead
+
+
+def test_the_bot_gives_up_when_it_is_told_to_stop():
+    class _Stub:
+        def open(self):
+            raise LoginError("no way to authenticate")
+
+        def mark_dead(self, reason=""):  # noqa: ARG002
+            pass
+
+    stopping = {"flag": True}
+    assert _wait_for_session(_Stub(), 900, stopping) is None
+
+
+# ------------------------------------------------------------ safe mode
+def test_a_safe_mode_from_the_dead_session_is_cleared(cfg, store):
+    from ibot.risk import RiskGuard
+
+    risk = RiskGuard(cfg, store)
+    risk.enter_safe_mode("the session expired — a new cookie is needed", minutes=1)
+    assert risk.in_safe_mode()
+
+    assert risk.clear_session_safe_mode() is True
+    assert not risk.in_safe_mode()
+
+
+def test_a_safe_mode_instagram_asked_for_is_kept(cfg, store):
+    from ibot.risk import RiskGuard
+
+    risk = RiskGuard(cfg, store)
+    risk.enter_safe_mode("Instagram asked the bot to slow down", minutes=1)
+
+    assert risk.clear_session_safe_mode() is False
+    assert risk.in_safe_mode()
 
 
 # ------------------------------------------------------------- the desk

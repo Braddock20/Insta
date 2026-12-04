@@ -26,9 +26,9 @@ session:
   settings_file: "state/session.json"
 
   # When Instagram revokes the session, the bot waits this long before it
-  # tries to log in again. Asking every minute only makes the account
-  # look like it is attacking Instagram.
-  dead_retry_gap_seconds: 300
+  # tries to log in again. Every attempt is a login call, and Instagram
+  # counts those against the account — so this is deliberately long.
+  dead_retry_gap_seconds: 900
 
 network:
   # Only needed when the account is used from a country Instagram does not

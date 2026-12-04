@@ -503,10 +503,10 @@ This is the part every bot gets wrong, so it is worth being explicit.
    back "login required" marks the session as gone. The request desk, the
    automatic actions and the inbox stop asking at once, because a revoked
    cookie that keeps knocking on the same door is exactly what Instagram
-   reads as an attack. The bot then tries to log in again every five
-   minutes and says so in `/status` and on `/api/health`, until a fresh
-   cookie is put in place. The old build's check was fooled by a link that
-   also exists on the logged-out page.
+   reads as an attack. The bot then tries to log in again every quarter
+   of an hour and says so in `/status` and on `/api/health`, until a
+   fresh cookie is put in place. The old build's check was fooled by a
+   link that also exists on the logged-out page.
 5. **The request rate is low.** One inbox read every 45 seconds, a random
    pause between calls, and hard caps on every visible action.
 
@@ -683,6 +683,11 @@ value in `IGBOT_SESSIONID` (or in `secrets/cookies.txt`) and restart. Until
 then the bot pauses its own work instead of throwing failed requests at
 Instagram, and `/api/health` answers `"ok": false` with
 `"needs_new_cookie": true` so the state is visible from outside.
+
+The bot does not exit when the cookie is refused: the container stays up,
+keeps answering the health endpoint and keeps trying to log in every
+fifteen minutes. A dead container reads as an outage, and the old build
+died on every restart until a new cookie was put in place.
 
 **Instagram asks for a verification code** — that only happens on a password
 login from a new device. Use the cookie instead; it never triggers a

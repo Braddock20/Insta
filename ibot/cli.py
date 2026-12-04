@@ -86,6 +86,35 @@ def _api_port(cfg, override: int | None = None) -> int:
         return 8000
 
 
+def _wait_for_session(session, gap: float, stopping: dict):
+    """Wait until a session can be opened.
+
+    Instagram revoking the cookie must not take the service down: the
+    bot waits for a fresh one instead, and the health endpoint keeps
+    answering meanwhile. Returns the client, or None when the bot was
+    told to stop while waiting.
+    """
+    while not stopping["flag"]:
+        try:
+            api = session.open()
+            if api is not None:
+                return api
+        except LoginError as exc:
+            session.mark_dead(str(exc))
+            print(f"🔒 {exc}")
+            print(f"   waiting {int(gap)}s for a fresh cookie")
+        except Exception as exc:  # noqa: BLE001
+            # A network hiccup is not a dead session — it is just a bad
+            # moment. Try again.
+            log.error("could not log in: %s", exc)
+        # The wait is cut into slices so a stop signal is not held up
+        # for a quarter of an hour.
+        deadline = time.time() + gap
+        while time.time() < deadline and not stopping["flag"]:
+            time.sleep(min(2.0, max(0.0, deadline - time.time())))
+    return None
+
+
 def _rebuild(risk=None) -> bool:
     """Try to build the session again. True when it worked."""
     session = _session_holder.get("session")
@@ -354,12 +383,82 @@ def cmd_autopilot(args) -> int:
 def cmd_watch(args) -> int:
     cfg, store, guardrails, rulebook, ai = _prepare(args)
     risk = RiskGuard(cfg, store)
-    session, api = _client(cfg, risk=risk)
+    session = SessionManager(cfg)
+    # The guard is attached before the first client is built, so a rebuilt
+    # session keeps its budget as well.
+    session.risk = risk
     _session_holder["session"] = session
+
+    stopping = {"flag": False}
+
+    def _stop(signum, frame):  # noqa: ARG001
+        stopping["flag"] = True
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+
+    # The control API starts *before* the login. A revoked cookie must not
+    # take the whole service down: the health endpoint is how the owner
+    # finds out that a new cookie is needed, so it has to answer even when
+    # the bot has nothing else to do.
+    from .api import APIContext, serve, token_from_env
+
+    port = _api_port(cfg)
+    api_enabled = bool(cfg.get("api.enabled", False))
+    ctx = APIContext(
+        cfg=cfg,
+        store=store,
+        guardrails=guardrails,
+        token=token_from_env() if api_enabled else "",
+        started_at=time.time(),
+        session_state=session.health,
+        log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
+    )
+    httpd = serve(ctx, port=port)
+    import threading
+
+    threading.Thread(target=httpd.serve_forever, name="api", daemon=True).start()
+    if api_enabled:
+        print(f"🌐 the control API is listening on port {port}")
+    else:
+        print(f"🩺 the health endpoint is listening on port {port} (the API is off)")
+
+    keepalive = None
+    if bool(cfg.get("keepalive.enabled", False)):
+        host = cfg.get("keepalive.host", "127.0.0.1")
+        url = str(cfg.get("keepalive.url", "") or "")
+        if not url:
+            # On Render the public URL is handed to us in the environment.
+            external = os.environ.get("RENDER_EXTERNAL_URL", "").strip("/")
+            url = f"https://{external}/api/health" if external else f"http://{host}:{port}/api/health"
+        keepalive = KeepAlive(url, interval=int(cfg.get("keepalive.interval_seconds", 240) or 240))
+        keepalive.start()
+
+    # Log in. When Instagram has revoked the cookie the bot does not die:
+    # it waits for a fresh one and says so on the health endpoint. A
+    # container that exits is an outage; a container that waits is a
+    # sentence in a log.
+    #
+    # The gap is deliberately long. Every attempt is a login call, and
+    # Instagram counts those against the account.
+    dead_gap = float(cfg.get("session.dead_retry_gap_seconds", 900) or 900)
+    api = _wait_for_session(session, dead_gap, stopping)
+    if api is None:
+        print("👋 stopped before the session was up")
+        try:
+            httpd.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+
     # A revoked cookie can still log in — the login call only reads the
     # cookie. One real call says whether the session works at all.
     if not session.verify():
         print("🔒 the session does not work — the bot is waiting for a fresh cookie")
+    else:
+        # A safe mode left over from the dead session must not keep the
+        # bot asleep now that it works again.
+        risk.clear_session_safe_mode()
 
     media = MediaBot(api, cfg, store, guardrails, risk=risk, session_state=lambda: session.alive)
 
@@ -421,60 +520,8 @@ def cmd_watch(args) -> int:
         bridge.start()
         print("📡 the push channel is connecting — answers will come in seconds")
 
-    keepalive = None
-    httpd = None
-
-    # The control API runs in the same process as the bot, so a platform
-    # health check has something to talk to and one command is enough to
-    # run the whole thing.
-    #
-    # The server always starts, even when the API is switched off: a port
-    # that answers /api/health is worth more than a closed one, and
-    # without a token every other route stays closed anyway.
-    from .api import APIContext, serve, token_from_env
-
-    port = _api_port(cfg)
-    api_enabled = bool(cfg.get("api.enabled", False))
-    ctx = APIContext(
-        cfg=cfg,
-        store=store,
-        guardrails=guardrails,
-        token=token_from_env() if api_enabled else "",
-        started_at=time.time(),
-        session_state=session.health,
-        log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
-    )
-    httpd = serve(ctx, port=port)
-    import threading
-
-    threading.Thread(target=httpd.serve_forever, name="api", daemon=True).start()
-    if api_enabled:
-        print(f"🌐 the control API is listening on port {port}")
-    else:
-        print(f"🩺 the health endpoint is listening on port {port} (the API is off)")
-
-    if bool(cfg.get("keepalive.enabled", False)):
-        port = _api_port(cfg)
-        host = cfg.get("keepalive.host", "127.0.0.1")
-        url = str(cfg.get("keepalive.url", "") or "")
-        if not url:
-            # On Render the public URL is handed to us in the environment.
-            external = os.environ.get("RENDER_EXTERNAL_URL", "").strip("/")
-            url = f"https://{external}/api/health" if external else f"http://{host}:{port}/api/health"
-        keepalive = KeepAlive(url, interval=int(cfg.get("keepalive.interval_seconds", 240) or 240))
-        keepalive.start()
-
-    stopping = {"flag": False}
-
-    def _stop(signum, frame):  # noqa: ARG001
-        stopping["flag"] = True
-
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
-
     poll = int(cfg.get("behaviour.poll_seconds", 45) or 45)
     auto_every = int(cfg.get("behaviour.automations_every_seconds", 900) or 900)
-    dead_gap = float(cfg.get("session.dead_retry_gap_seconds", 300) or 300)
 
     def _rewire() -> None:
         """Point every part of the bot at the client that is alive now."""
@@ -488,6 +535,7 @@ def cmd_watch(args) -> int:
         # well — otherwise it keeps asking the dead session for the
         # requests inbox.
         desk.client = api
+        risk.clear_session_safe_mode()
 
     print(f"🤖 watching as @{session.status().username} (every {poll}s, Ctrl-C to stop)")
     last_auto = 0.0

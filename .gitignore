@@ -7,3 +7,16 @@ venv/
 .env
 target/
 Cargo.lock
+
+# The account. The cookie in secrets/ is a full login to your Instagram
+# account — it must never end up in the repository.
+secrets/
+
+# The runtime state: the session, the database, the scanned lists.
+state/
+
+# The log file.
+logs/
+
+# The backups that /backup makes.
+backups/

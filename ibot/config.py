@@ -45,6 +45,71 @@ DEFAULTS: dict[str, Any] = {
     "state": {
         "database": "state/igbot.db",
     },
+    "speed": {
+        # How many things are read at the same time.
+        "commands_parallel": 8,
+        # How many names Instagram gives back per page.
+        "page_size": 200,
+        # Drop the human pause while a read-only scan is running.
+        "turbo": True,
+        # A pause between the pages of a scan, in milliseconds.
+        "request_delay_ms": 40,
+    },
+    "jobs": {
+        # How many long commands may run at the same time.
+        "max_parallel": 3,
+        # How often a running job posts its progress, in seconds.
+        "progress_interval_seconds": 8,
+    },
+    "requests": {
+        # The request desk. Off by default: accepting a message request
+        # is visible to the sender, so it is the account owner's call.
+        "auto_accept": False,
+        # How often the requests inbox is looked at, in seconds.
+        "every_seconds": 20,
+        # Only accept requests that read like a collaboration.
+        "only_collab": False,
+        # Only accept requests from people you already follow.
+        "following_only": False,
+        # Words that make a request count as a collaboration. Empty means
+        # the built-in list is used.
+        "collab_keywords": [],
+        # Names that are never accepted, separated by commas.
+        "block_list": "",
+        # How many requests may be accepted in one hour.
+        "max_per_hour": 20,
+        # How many requests are read per pass.
+        "amount": 20,
+        # The pause between two acceptances, in seconds.
+        "gap_min": 4,
+        "gap_max": 12,
+        # Say so in the note-to-self conversation when one is accepted.
+        "notify": True,
+    },
+    "unfollow": {
+        # The master switch for removing the accounts that do not follow
+        # back. Nothing is removed while this is false.
+        "enabled": True,
+        # Rehearse instead of act.
+        "dry_run": False,
+        # How many to remove in one run. 0 means no limit.
+        "limit": 0,
+        # The pause between two removals, in seconds.
+        "gap_min": 2,
+        "gap_max": 5,
+        # A longer pause every so many removals, in seconds.
+        "breather_every": 25,
+        "breather_min": 25,
+        "breather_max": 75,
+        # Ask Instagram whether the account still follows back, right
+        # before it is removed.
+        "verify_first": True,
+        # Accounts that are never removed, separated by commas.
+        "whitelist": "",
+        # Skip the verified accounts / the private accounts.
+        "skip_verified": False,
+        "skip_private": False,
+    },
     "behaviour": {
         "poll_seconds": 45,
         "thread_count": 25,

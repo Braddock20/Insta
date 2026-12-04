@@ -262,6 +262,17 @@ class BaseClient:
         """Unfollow by numeric id. Prefer pk; username only used if pk missing."""
         raise NotImplementedError
 
+    def friendship_status(self, user_id: str) -> tuple[bool, bool]:
+        """``(following, followed_by)`` for one account.
+
+        This is the check that keeps a cleanup honest: right before
+        removing somebody, the bot asks Instagram whether that person
+        is still following back. A list that was taken an hour ago can
+        be out of date, and an account that followed back in the
+        meantime must not be removed.
+        """
+        raise NotImplementedError
+
     # ------------------------------------------------------------- notes
     def notes(self) -> list[Note]:
         raise NotImplementedError

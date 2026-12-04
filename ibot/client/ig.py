@@ -570,6 +570,76 @@ class ApiClient(BaseClient):
                 return False
         return False
 
+    def tray_story_groups(self) -> dict[str, list[str]]:
+        """One tray call -> {username: [media id, ...]}.
+
+        The grouping is what lets the caller apply its rules per account
+        before anything is marked seen: the cap is per account, and the
+        whole point of this path is that it is one request, not one per
+        account.
+        """
+        groups: dict[str, list[str]] = {}
+        priv = getattr(self.cl, "private_request", None)
+        reels_fn = getattr(self.cl, "reels_tray", None)
+        raw = None
+        if callable(reels_fn):
+            try:
+                raw = self._call(reels_fn)
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is None and callable(priv):
+            try:
+                raw = self._call(priv, "feed/reels_tray/")
+            except Exception:  # noqa: BLE001
+                raw = None
+        if not raw:
+            return groups
+        tray = raw.get("tray") if isinstance(raw, dict) else getattr(raw, "tray", None)
+        if not tray:
+            return groups
+
+        my_id = str(getattr(self, "_own_user_id", "") or "")
+        for item in tray:
+            if isinstance(item, dict):
+                user = item.get("user") or {}
+                uname = str(user.get("username") or "")
+                uid = str(user.get("pk") or user.get("id") or item.get("id") or "")
+                items = item.get("items") or []
+                media_ids = item.get("media_ids") or []
+            else:
+                user = getattr(item, "user", None)
+                uname = str(getattr(user, "username", "") or "") if user else ""
+                uid = str(getattr(item, "pk", None) or getattr(item, "id", None) or "")
+                items = getattr(item, "items", None) or []
+                media_ids = list(getattr(item, "media_ids", None) or [])
+
+            if my_id and uid and str(uid) == my_id:
+                continue
+
+            ids: list[str] = []
+            for story in items:
+                pk = (
+                    str(story.get("pk") or story.get("id") or "")
+                    if isinstance(story, dict)
+                    else str(getattr(story, "pk", None) or getattr(story, "id", None) or "")
+                )
+                if not pk:
+                    continue
+                ids.append(pk if "_" in pk else (f"{pk}_{uid}" if uid else pk))
+            for mid in media_ids:
+                mid = str(mid)
+                if not mid:
+                    continue
+                ids.append(mid if ("_" in mid or not uid) else f"{mid}_{uid}")
+
+            if ids:
+                groups[uname or uid] = ids
+        return groups
+
+    def view_story_ids(self, media_ids: list[str]) -> bool:
+        """Mark a list of story media ids as seen — one request."""
+        return self._seen_stories_raw(media_ids)
+
     def _seen_stories_raw(self, media_ids: list[str]) -> bool:
         """Batch mark-seen — no media/info."""
         if not media_ids:
@@ -873,6 +943,44 @@ class ApiClient(BaseClient):
         except InstagramError:
             return False
         return self.follow_by_id(uid, username)
+
+    def friendship_status(self, user_id: str) -> tuple[bool, bool]:
+        """``(following, followed_by)`` for one account.
+
+        The Rust engine is asked first: it reads the same endpoint
+        without building a Python object out of it, which is what makes
+        a verification pass over a few hundred accounts affordable.
+        """
+        uid = str(user_id or "").strip()
+        if not uid:
+            return (False, False)
+
+        engine = getattr(self, "bulk", None)
+        if engine is not None:
+            try:
+                info = engine.user_info(uid)
+            except Exception:  # noqa: BLE001
+                info = {}
+            status = (info or {}).get("friendship_status") or {}
+            if status:
+                return (bool(status.get("following")), bool(status.get("followed_by")))
+
+        getter = getattr(self.cl, "user_friendship_v1", None)
+        if not callable(getter):
+            return (False, False)
+        try:
+            friendship = self._call(getter, uid)
+        except (InstagramError, TypeError, ValueError):
+            return (False, False)
+        if isinstance(friendship, dict):
+            return (
+                bool(friendship.get("following")),
+                bool(friendship.get("followed_by")),
+            )
+        return (
+            bool(getattr(friendship, "following", False)),
+            bool(getattr(friendship, "followed_by", False)),
+        )
 
     def unfollow(self, username: str) -> bool:
         """Unfollow by username. Resolves id once, then uses the robust by-id path."""

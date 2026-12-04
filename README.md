@@ -226,6 +226,123 @@ otherwise would be a lie in the code.
 
 ---
 
+## Message requests, background jobs and an accurate graph
+
+Three things were rebuilt in December 2026, because they were the three
+that were actually wrong.
+
+### The request desk — collaboration invites, accepted by itself
+
+Every message from somebody you do not follow lands in the
+**message-requests** box, and that is also where Instagram puts
+collaboration invites. The old bot read that box only when
+`behaviour.accept_requests` was on — and then it read the message and
+answered it, which it could not do, because a request has no composer
+until it is accepted.
+
+The desk (`ibot/requests.py`) is a separate loop with its own clock:
+
+```
+   request arrives ──▶ the desk looks at the requests inbox every 20s
+                     ──▶ filter ──▶ approve ──▶ write it down ──▶ tell you
+```
+
+* `/requests` shows what is waiting and what the desk is doing.
+* `/accept <id>` accepts one by hand.
+* `/acceptall` accepts everything that is waiting right now.
+
+The rules, all under `requests:` in `config.yaml`:
+
+| Setting | What it does |
+|---|---|
+| `auto_accept` | The master switch. Off means nothing is accepted by itself. |
+| `every_seconds` | How often the requests inbox is looked at. |
+| `only_collab` | Only accept requests that read like a collaboration. |
+| `following_only` | Only accept requests from people you already follow. |
+| `block_list` | Names that are never accepted. |
+| `max_per_hour` | How many may be accepted in one hour. |
+| `gap_min` / `gap_max` | The pause between two acceptances. |
+| `notify` | Say so in your note-to-self conversation. |
+
+Every acceptance is written to the `accepted_requests` table and to the
+audit trail, so you can always see who was let in.
+
+### Background jobs — the bot answers while it works
+
+`/scan`, `/unfollowers` and `/followback` take minutes. They used to run
+*inside* the poll, which froze the inbox until they finished and left
+you with nothing to look at but the fact that nothing was happening.
+
+Now they are **jobs**: the answer comes back at once, the work happens
+beside the inbox, and the job posts its progress into the same
+conversation every few seconds.
+
+```
+   /unfollowers ──▶ "🚀 job #7 started"   (straight away)
+                ──▶ progress in the chat every 8 seconds
+                ──▶ the final report when it is done
+```
+
+* `/jobs` lists what is running and what finished.
+* `/cancel <id>` stops one.
+* Several jobs run at once (`jobs.max_parallel`, default 3) — a cleanup
+  and a scan do not wait for each other.
+
+### An accurate picture of the account
+
+Three bugs made the "who does not follow me back" list wrong, and every
+one of them led to the bot removing people it should not have:
+
+1. **The graph only ever grew.** An account that unfollowed you stayed a
+   follower in the database forever. A fresh scan now *replaces* the half
+   of the graph it walked.
+2. **The filters read fields that were never stored.** `is_verified` and
+   `is_private` are saved now, so `--skip verified` and `--skip private`
+   do something at last.
+3. **The list was acted on without being checked.** Before every removal
+   the bot asks Instagram whether that account still follows back
+   (`unfollow.verify_first`). Anybody who came back after the list was
+   taken is left alone, and the report says so.
+
+A scan also **checks itself**. The two lists are walked at the same
+time, and each one is compared with the number on your profile. A list
+that comes back short is walked again with the other engine; if it is
+still short, the answer says so instead of quietly pretending.
+
+#### Sorting and filtering
+
+```
+/nonfollowers                      the list, oldest follows first
+/nonfollowers --sort oldest        the accounts you followed longest ago
+/nonfollowers --sort newest        the most recent follows
+/nonfollowers --sort name          alphabetical
+/nonfollowers --sort followers     by size (one request per account)
+/nonfollowers --skip private       leave the private accounts out
+/nonfollowers --skip verified      ... and the verified ones
+/nonfollowers --only private       only the private accounts
+/nonfollowers --limit 100          only the first hundred
+```
+
+`oldest` is the interesting one. Instagram hands the following list back
+newest-first, so the *end* of it is the accounts you followed longest ago
+— and those are the ones that turned out not to follow back. It costs
+nothing: the position is already in the list.
+
+#### The cleanup
+
+`/unfollowers` removes the accounts that do not follow back. It takes
+the picture again first, checks every target, and then removes them **in
+a shuffled order with human-shaped pauses** — the pause between two
+removals is log-uniform (short waits are common, long ones are rare), and
+every `unfollow.breather_every` removals there is a longer rest. A person
+does not unfollow in alphabetical order at a fixed interval, and that
+difference is most of what the rhythm of the account is made of.
+
+`/unfollowers --dry` shows the list without touching anything.
+`unfollow.enabled: false` switches the whole thing off.
+
+---
+
 ## Configuration
 
 Everything lives in `config.yaml`, with the comments inline. The parts you

@@ -22,9 +22,11 @@ from .commands import CommandRouter
 from .config import load as load_config
 from .dm import DMBot
 from .guardrails import Guardrails
+from .jobs import JobRunner
 from .keepalive import KeepAlive
 from .media import MediaBot
 from .realtime import RealtimeBridge
+from .requests import RequestDesk
 from .risk import RiskGuard
 from .rules import Rulebook
 from .session import LoginError, SessionManager
@@ -325,6 +327,16 @@ def cmd_watch(args) -> int:
     if bool(cfg.get("realtime.enabled", True)):
         bridge = RealtimeBridge(api.cl, cfg, on_message=lambda push: bot.handle_realtime(push))
 
+    # The background job runner. Long commands — a scan, a cleanup — run
+    # here instead of inside the poll, so the inbox keeps working while
+    # they do and their progress comes back live.
+    jobs = JobRunner(cfg, store)
+    jobs.start()
+
+    # The request desk: it accepts message requests (the box where
+    # collaboration invites arrive) on its own clock.
+    desk = RequestDesk(api, cfg, store, risk=risk)
+
     router = CommandRouter(
         api,
         cfg,
@@ -335,8 +347,25 @@ def cmd_watch(args) -> int:
         risk=risk,
         protocol=session.protocol,
         realtime=bridge,
+        jobs=jobs,
+        desk=desk,
     )
     bot = DMBot(api, cfg, store, guardrails, rulebook, ai, command_router=router, risk=risk)
+
+    # The jobs and the desk answer into the conversation they were
+    # started from. The client is read through the bot, so a rebuilt
+    # session is picked up without restarting anything.
+    def _notify(thread_id: str, text: str) -> None:
+        if not thread_id or not text:
+            return
+        try:
+            bot.client.send_text(thread_id, text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not post a message: %s", exc)
+
+    jobs.notifier = _notify
+    desk.notify = _notify
+    desk.start()
 
     if args.prime:
         bot.prime()
@@ -432,6 +461,8 @@ def cmd_watch(args) -> int:
         if bot.wake.wait(timeout=poll):
             bot.wake.clear()
 
+    desk.stop()
+    jobs.stop()
     if keepalive:
         keepalive.stop()
     if bridge is not None:

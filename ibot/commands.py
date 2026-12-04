@@ -19,6 +19,7 @@ All the real work lives in the client and in the media helpers.
 from __future__ import annotations
 
 import json
+import random
 import shlex
 import tempfile
 import time
@@ -28,6 +29,7 @@ from typing import Any, Callable
 
 from . import log
 from .client.base import Thread
+from .risk import human_gap
 
 log = log.get(__name__)
 
@@ -41,6 +43,15 @@ class CommandResult:
 
     def __str__(self) -> str:
         return self.text
+
+    def __contains__(self, item: object) -> bool:
+        """``"something" in answer`` works on the text of the answer.
+
+        A command that attaches a JSON file returns a CommandResult, and
+        every caller that only wants to look at the text should not have
+        to know that.
+        """
+        return str(item) in self.text
 
 
 class CommandError(RuntimeError):
@@ -61,6 +72,8 @@ class CommandRouter:
         risk=None,
         protocol=None,
         realtime=None,
+        jobs=None,
+        desk=None,
     ):
         self.client = client
         self.cfg = cfg
@@ -71,8 +84,15 @@ class CommandRouter:
         self.risk = risk
         self.protocol = protocol
         self.realtime = realtime
+        # The background job runner. When it is there, the long
+        # commands run beside the inbox instead of inside it.
+        self.jobs = jobs
+        # The request desk — the thing that accepts message requests.
+        self.desk = desk
         self.started_at = time.time()
         self._commands: dict[str, tuple[str, Callable[[list[str], Thread], str]]] = {}
+        # Long commands: (help, fn(args, thread, progress)).
+        self._long: dict[str, tuple[str, Callable[[list[str], Thread, Any], str]]] = {}
         self._register_all()
 
     # ------------------------------------------------------------- plumbing
@@ -85,8 +105,27 @@ class CommandRouter:
 
         return wrap
 
+    def register_long(self, name: str, help_text: str):
+        """Decorator that adds a *long* command to the table.
+
+        A long command is one that takes more than a couple of seconds:
+        a full scan, a cleanup, a walk of the story tray. When a job
+        runner is attached these run in the background, so the inbox
+        keeps working and the answer comes back as progress.
+        """
+
+        def wrap(fn: Callable[[list[str], Thread, Any], str]):
+            self._long[name] = (help_text, fn)
+            return fn
+
+        return wrap
+
     def names(self) -> list[str]:
-        return sorted(self._commands)
+        return sorted(set(self._commands) | set(self._long))
+
+    def _help_of(self, name: str) -> str:
+        entry = self._commands.get(name) or self._long.get(name)
+        return entry[0] if entry else ""
 
     def run(self, text: str, thread: Thread | None = None) -> str:
         """Run a command and return the answer."""
@@ -101,6 +140,8 @@ class CommandRouter:
             return "Send a command, or /help to see the list."
         name = parts[0].lower().lstrip("/")
         args = parts[1:]
+        if name in self._long:
+            return self._run_long(name, args, thread)
         entry = self._commands.get(name)
         if entry is None:
             close = [n for n in self._commands if n.startswith(name[:3])]
@@ -114,6 +155,46 @@ class CommandRouter:
         except Exception as exc:  # noqa: BLE001
             log.exception("command /%s failed", name)
             return f"❌ /{name} failed: {type(exc).__name__}: {exc}"
+
+    # -------------------------------------------------------- long commands
+    def _run_long(self, name: str, args: list[str], thread: Thread | None) -> str:
+        """Start a long command, in the background when that is possible."""
+        entry = self._long.get(name)
+        if entry is None:
+            return ""
+        _help, fn = entry
+        thread_id = str(getattr(thread, "id", "") or "")
+
+        if self.jobs is None:
+            # No runner: do the work here, the way it always was.
+            try:
+                return fn(args, thread, None)
+            except CommandError as exc:
+                return f"⚠️ {exc}"
+            except Exception as exc:  # noqa: BLE001
+                log.exception("command /%s failed", name)
+                return f"❌ /{name} failed: {type(exc).__name__}: {exc}"
+
+        job = self.jobs.submit(
+            kind=name,
+            fn=self._long_worker,
+            label=f"/{name} " + " ".join(args),
+            thread_id=thread_id,
+            extra=(fn, args, thread),
+        )
+        log.info("started job #%s for /%s", job.id, name)
+        return (
+            f"🚀 job #{job.id} started: /{name}\n"
+            "it runs in the background — the bot keeps answering meanwhile, "
+            "and the result comes here when it is done. /jobs shows it."
+        )
+
+    def _long_worker(self, job, fn, args, thread):
+        """The body of a background job."""
+        from .jobs import JobProgress
+
+        progress = JobProgress(job, self.jobs)
+        return fn(args, thread, progress)
 
     # ------------------------------------------------------------ utilities
     @property
@@ -282,6 +363,153 @@ class CommandRouter:
         text = " ".join((text or "").split())
         return text if len(text) <= size else text[: size - 1] + "…"
 
+    # ------------------------------------------------------- graph options
+    def _options(self, args: list[str]) -> dict[str, Any]:
+        """Parse the flags of a list command.
+
+        ``--sort oldest``    the order of the list
+        ``--limit 100``      how many of them
+        ``--skip private``   what to leave out
+        ``--only verified``  what to keep
+        ``--dry``            show it, do not do it
+        """
+        opts: dict[str, Any] = {
+            "sort": "",
+            "limit": 0,
+            "skip": set(),
+            "only": set(),
+            "yes": False,
+            "dry": False,
+        }
+        args = list(args or [])
+        i = 0
+        while i < len(args):
+            arg = str(args[i])
+            if not arg.startswith("--"):
+                i += 1
+                continue
+            name, _, value = arg[2:].partition("=")
+            name = name.strip().lower()
+            if not value:
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                    value = str(args[i + 1])
+                    i += 1
+            value = value.strip().lower()
+            if name in ("sort", "order"):
+                opts["sort"] = value
+            elif name in ("limit", "count", "n"):
+                opts["limit"] = int(value) if value.isdigit() else 0
+            elif name == "skip":
+                opts["skip"].update(v for v in value.split(",") if v)
+            elif name == "only":
+                opts["only"].update(v for v in value.split(",") if v)
+            elif name in ("yes", "force"):
+                opts["yes"] = True
+            elif name in ("dry", "dry-run", "rehearse", "preview", "plan"):
+                opts["dry"] = True
+            i += 1
+        return opts
+
+    def _filter_rows(self, rows: list[dict], opts: dict[str, Any]) -> list[dict]:
+        """The whitelist and the ``--skip`` / ``--only`` filters."""
+        whitelist = {
+            name.strip().lstrip("@").lower()
+            for name in str(self.cfg.get("unfollow.whitelist", "") or "").split(",")
+            if name.strip()
+        }
+        skip_verified = bool(self.cfg.get("unfollow.skip_verified", False)) or (
+            "verified" in opts["skip"]
+        )
+        skip_private = bool(self.cfg.get("unfollow.skip_private", False)) or (
+            "private" in opts["skip"]
+        )
+        only_verified = "verified" in opts["only"]
+        only_private = "private" in opts["only"]
+
+        out: list[dict] = []
+        for row in rows:
+            name = str(row.get("username") or "")
+            if name and name.lower() in whitelist:
+                continue
+            verified = bool(row.get("is_verified"))
+            private = bool(row.get("is_private"))
+            if only_verified and not verified:
+                continue
+            if only_private and not private:
+                continue
+            if skip_verified and verified:
+                continue
+            if skip_private and private:
+                continue
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _rank(row: dict) -> int:
+        """Where in the following list this account sits (0 = most recent)."""
+        try:
+            return int(row.get("following_rank"))
+        except (TypeError, ValueError):
+            return -1
+
+    def _sort_rows(self, rows: list[dict], opts: dict[str, Any]) -> list[dict]:
+        """Order the list the way it was asked for.
+
+        ``oldest`` is the interesting one. Instagram hands the following
+        list back newest-first, so the *end* of it is the accounts you
+        followed longest ago — and those are the ones that turned out not
+        to follow back. That order costs nothing: the position is already
+        in the list, no extra request is needed.
+        """
+        key = str(opts.get("sort") or "").lower()
+        if key == "name":
+            return sorted(rows, key=lambda r: str(r.get("username") or "").lower())
+        if key == "newest":
+            return sorted(
+                rows,
+                key=lambda r: (
+                    self._rank(r) if self._rank(r) >= 0 else 10**9,
+                    str(r.get("username") or ""),
+                ),
+            )
+        if key == "oldest":
+            return sorted(
+                rows,
+                key=lambda r: (
+                    -self._rank(r) if self._rank(r) >= 0 else 10**9,
+                    str(r.get("username") or ""),
+                ),
+            )
+        if key == "random":
+            out = list(rows)
+            random.shuffle(out)
+            return out
+        return sorted(rows, key=lambda r: str(r.get("username") or "").lower())
+
+    def _follower_counts(self, rows: list[dict], limit: int = 0) -> dict[str, int]:
+        """How many followers each account has.
+
+        One request per account, in parallel — so this is only used when
+        the list is explicitly asked to be ordered by size.
+        """
+        people = rows[:limit] if limit else rows
+
+        def one(row: dict) -> tuple[str, int]:
+            name = str(row.get("username") or "")
+            if not name:
+                return name, 0
+            try:
+                profile = self.client.profile(name)
+            except Exception:  # noqa: BLE001
+                return name, 0
+            return name, int(getattr(profile, "follower_count", 0) or 0)
+
+        if not people:
+            return {}
+        workers = min(16, max(1, len(people)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return dict(pool.map(one, people))
+
     # ----------------------------------------------------------- registration
     def _register_all(self) -> None:
         self._register_meta()
@@ -302,7 +530,7 @@ class CommandRouter:
         def _help(args, thread):
             groups = [
                 ("⚡ Basics", ["help", "whoami", "status", "health", "relogin", "ping", "uptime", "about", "version", "engine"]),
-                ("💬 Inbox", ["inbox", "threads", "unread", "last", "requests", "accept", "reply", "send", "react", "clear", "dms", "dmsearch"]),
+                ("💬 Inbox", ["inbox", "threads", "unread", "last", "requests", "accept", "acceptall", "reply", "send", "react", "clear", "dms", "dmsearch"]),
                 ("📸 Stories", ["stories", "storyview", "storylike", "storiesall", "viewall", "storyreply", "viewers", "highlights"]),
                 ("🖼 Posts", ["post", "like", "unlike", "comments", "comment", "feed", "reels"]),
                 ("👥 People", ["profile", "follow", "unfollow", "followers", "following", "followback", "mutuals", "search"]),
@@ -312,7 +540,7 @@ class CommandRouter:
                 ("🚀 Publishing", ["postphoto", "postvideo", "storypost"]),
                 ("🤖 Automation", ["auto", "autolike", "autoview", "autostory", "autofollow", "autocomment", "autonote", "autowelcome", "autostorypost"]),
                 ("🔒 Safety", ["risk", "quiet", "pause", "resume", "protocol", "protocolprobe", "realtime", "backup"]),
-                ("📊 Limits", ["stats", "caps", "tasks", "cancel"]),
+                ("📊 Limits", ["stats", "caps", "tasks", "jobs", "cancel"]),
             ]
             lines = [
                 "╔══════════════════════════════════════╗",
@@ -326,7 +554,7 @@ class CommandRouter:
                 lines.append(f"▸ {title}")
                 lines.append("─" * 36)
                 for n in names:
-                    help_text = self._commands.get(n, ("", None))[0]
+                    help_text = self._help_of(n)
                     lines.append(f"  /{n}")
                     if help_text:
                         lines.append(f"      {help_text}")
@@ -450,20 +678,57 @@ class CommandRouter:
 
         @self.register("requests", "message requests waiting for approval")
         def _requests(args, thread):
+            """What is waiting, and what the desk is doing about it."""
+            lines: list[str] = []
+            if self.desk is not None:
+                health = self.desk.health()
+                lines.append(
+                    f"auto-accept: {'on' if health['enabled'] else 'off'} · "
+                    f"every {health['every_seconds']:.0f}s · "
+                    f"accepted this hour: {health['accepted_this_hour']}"
+                )
+                if health.get("detail"):
+                    lines.append(health["detail"])
             pending = self.client.pending_threads(amount=20)
             if not pending:
-                return "no message requests"
-            return "\n".join(
+                lines.append("no message requests")
+                return "\n".join(lines)
+            lines.append(f"{len(pending)} request(s) waiting:")
+            lines += [
                 f"{t.id} · {t.peer}: {self._short(t.messages[0].text if t.messages else '')}"
                 for t in pending
-            )
+            ]
+            return "\n".join(lines)
 
         @self.register("accept", "accept a message request: /accept <id>")
         def _accept(args, thread):
             if not args:
                 raise CommandError("which request? /requests lists them")
             ok = self.client.approve_request(args[0])
+            if ok and self.store is not None:
+                try:
+                    self.store.record_request_accepted(args[0], detail="manual")
+                except Exception:  # noqa: BLE001
+                    pass
             return "✅ accepted" if ok else "❌ could not accept that request"
+
+        @self.register("acceptall", "accept every message request right now")
+        def _acceptall(args, thread):
+            pending = self.client.pending_threads(amount=50)
+            if not pending:
+                return "no message requests"
+            done = 0
+            for t in pending:
+                try:
+                    if self.client.approve_request(t.id):
+                        done += 1
+                        if self.store is not None:
+                            self.store.record_request_accepted(
+                                t.id, t.peer, detail="manual"
+                            )
+                except Exception:  # noqa: BLE001
+                    continue
+            return f"✅ accepted {done} of {len(pending)} request(s)"
 
         @self.register("reply", "reply to this conversation: /reply <text>")
         def _reply(args, thread):
@@ -728,16 +993,19 @@ class CommandRouter:
     def _register_graph(self) -> None:
         """The commands that read the whole account, not just the first page."""
 
-        @self.register("scan", "read every follower and following: /scan")
-        def _scan(args, thread):
-            summary = self.scanner.scan(kinds=("followers", "following"))
+        @self.register_long("scan", "read every follower and following: /scan")
+        def _scan(args, thread, progress=None):
+            summary = self.scanner.scan(kinds=("followers", "following"), progress=progress)
             lists = summary.get("lists", {})
             parts = []
             for kind, result in lists.items():
                 mark = "✅" if result.get("ok") else "❌"
-                parts.append(
-                    f"{mark} {kind}: {result.get('count', 0)} in {result.get('elapsed_ms', 0)} ms"
-                )
+                expected = result.get("expected") or 0
+                count = result.get("count", 0)
+                if expected and count and abs(expected - count) > max(10, int(expected * 0.05)):
+                    parts.append(f"{mark} {kind}: {count} of {expected} (Instagram hides some)")
+                else:
+                    parts.append(f"{mark} {kind}: {count} in {result.get('elapsed_ms', 0)} ms")
             lines = ["the picture is taken:", *parts]
             if not summary.get("ok", True):
                 errors = [
@@ -761,16 +1029,36 @@ class CommandRouter:
 
         @self.register("nonfollowers", "the people you follow that do not follow back")
         def _nonfollowers(args, thread):
+            """The list, in an order you asked for.
+
+            ``/nonfollowers --sort oldest`` puts the accounts you followed
+            longest ago first — the ones most likely to have stopped
+            following back. ``--sort followers`` orders by size, which
+            costs one request per account.
+            """
+            opts = self._options(args)
             rows = self._graph("nonfollowers")
+            rows = self._filter_rows(rows, opts)
             if not rows:
                 return "everyone you follow follows you back"
-            limit = self._limit(args[1:]) or 40
+
+            if opts["sort"] in ("followers", "fewest"):
+                counts = self._follower_counts(rows, opts["limit"] or 60)
+                rows = sorted(
+                    rows,
+                    key=lambda r: counts.get(str(r.get("username") or ""), 0),
+                    reverse=opts["sort"] == "followers",
+                )
+            else:
+                rows = self._sort_rows(rows, opts)
+
+            limit = opts["limit"] or 40
             names = [str(row.get("username") or row.get("pk")) for row in rows]
             lines = [f"{len(rows)} people you follow do not follow you back:"]
             for name in names[:limit]:
                 lines.append(f"@{name}")
-            if len(rows) > limit:
-                lines.append(f"… and {len(rows) - limit} more")
+            if len(names) > limit:
+                lines.append(f"… and {len(names) - limit} more")
             lines.append("/unfollowers removes them")
             return self._with_json("\n".join(lines), names, "nonfollowers")
 
@@ -784,65 +1072,77 @@ class CommandRouter:
             lines = [f"{len(rows)} people follow you but you do not follow back:"]
             for name in names[:limit]:
                 lines.append(f"@{name}")
-            if len(rows) > limit:
-                lines.append(f"… and {len(rows) - limit} more")
+            if len(names) > limit:
+                lines.append(f"… and {len(names) - limit} more")
             return self._with_json("\n".join(lines), names, "fans")
 
-        @self.register("unfollowers", "unfollow every non-follower now. Add 'dry' to only preview.")
-        def _unfollowers(args, thread):
-            """Remove every non-follower.
+        @self.register_long(
+            "unfollowers",
+            "unfollow every non-follower now. Add 'dry' to only preview.",
+        )
+        def _unfollowers(args, thread, progress=None):
+            """Remove every account that does not follow back.
 
-            Forces a fresh scan so the list is accurate, then unfollows each
-            one. No daily "already done" skips and no hourly/daily caps —
-            this is an explicit cleanup order.
+            Four things make this safe and four make it quick:
+
+            * the picture is taken again first, so the list is not from
+              yesterday;
+            * every target is asked about *again* right before it is
+              removed, so anybody who followed back in the meantime is
+              left alone;
+            * the order is shuffled, because a person does not unfollow
+              in alphabetical order;
+            * the removals are spread out, with a longer pause every so
+              often, so the rhythm of the account stays human.
             """
-            # 1. Always refresh the graph so the list is current
+            opts = self._options(args)
+
+            if not bool(self.cfg.get("unfollow.enabled", True)):
+                raise CommandError(
+                    "removing accounts is switched off (unfollow.enabled is false)"
+                )
+            if self.risk is not None and self.risk.in_safe_mode():
+                raise CommandError(
+                    f"the bot is in safe mode ({self.risk.state.safe_reason})"
+                )
+
+            # 1. Always refresh the graph so the list is current.
+            if progress is not None:
+                progress("taking a fresh picture of the account…")
             try:
-                self.scanner.scan(kinds=("followers", "following"))
+                self.scanner.scan(kinds=("followers", "following"), progress=progress)
             except Exception as exc:  # noqa: BLE001
                 log.warning("pre-unfollow scan failed (using last graph): %s", exc)
 
             rows = self._graph("nonfollowers")
+            rows = self._filter_rows(rows, opts)
             if not rows:
-                return "there is nobody to remove — graph is clean"
+                return "there is nobody to remove — the graph is clean"
 
-            limit = self._limit(args[:1], default=int(self.cfg.get("unfollow.limit", 0) or 0))
-            dry = any(a.lower() in ("dry", "rehearse", "preview", "plan", "list") for a in args)
-            whitelist = {
-                name.strip().lstrip("@").lower()
-                for name in str(self.cfg.get("unfollow.whitelist", "") or "").split(",")
-                if name.strip()
-            }
-            skip_verified = bool(self.cfg.get("unfollow.skip_verified", False))
-            skip_private = bool(self.cfg.get("unfollow.skip_private", False))
+            limit = opts["limit"] or int(self.cfg.get("unfollow.limit", 0) or 0)
+            if opts["sort"]:
+                rows = self._sort_rows(rows, opts)
+            else:
+                # A person does not unfollow in alphabetical order.
+                random.shuffle(rows)
+            if limit:
+                rows = rows[:limit]
 
-            targets = []
-            for row in rows:
-                name = str(row.get("username") or "")
-                if name and name.lower() in whitelist:
-                    continue
-                if skip_verified and row.get("is_verified"):
-                    continue
-                if skip_private and row.get("is_private"):
-                    continue
-                targets.append(row)
-                if limit and len(targets) >= limit:
-                    break
-
-            if not targets:
-                return "everybody on the list is on the whitelist"
-
+            dry = opts["dry"] or bool(self.cfg.get("unfollow.dry_run", False))
             if dry:
                 lines = [
-                    f"🧪 dry-run — {len(targets)} account(s) would be unfollowed:",
-                    *[f"@{row.get('username') or row.get('pk')}" for row in targets[:40]],
+                    f"🧪 dry-run — {len(rows)} account(s) would be unfollowed:",
+                    *[f"@{row.get('username') or row.get('pk')}" for row in rows[:40]],
                 ]
-                if len(targets) > 40:
-                    lines.append(f"… and {len(targets) - 40} more")
+                if len(rows) > 40:
+                    lines.append(f"… and {len(rows) - 40} more")
                 lines.append("send /unfollowers  (no args) to do it for real")
-                return self._with_json("\n".join(lines), [r.get("username") for r in targets], "unfollowers_dry")
+                return self._with_json(
+                    "\n".join(lines), [r.get("username") for r in rows], "unfollowers_dry"
+                )
 
-            # Gaps only — no guardrail caps / no "already done today"
+            # The gaps: the pause between two removals, and the longer
+            # pause that comes every so often.
             turbo = bool(self.cfg.get("speed.turbo", True))
             gap_min = float(self.cfg.get("unfollow.gap_min", 2) or 0)
             gap_max = float(self.cfg.get("unfollow.gap_max", 5) or 0)
@@ -851,41 +1151,88 @@ class CommandRouter:
                 gap_max = min(gap_max, 3.0)
             if gap_max < gap_min:
                 gap_max = gap_min
+            breather_every = int(self.cfg.get("unfollow.breather_every", 0) or 0)
+            breather_min = float(self.cfg.get("unfollow.breather_min", 25) or 25)
+            breather_max = float(self.cfg.get("unfollow.breather_max", 75) or 75)
+            if breather_max < breather_min:
+                breather_max = breather_min
+            verify = bool(self.cfg.get("unfollow.verify_first", True))
 
             done: list[str] = []
             failed: list[str] = []
-            for row in targets:
+            skipped: list[str] = []
+
+            for index, row in enumerate(rows):
+                if progress is not None:
+                    progress.check()
+                if self.risk is not None and self.risk.in_safe_mode():
+                    # Instagram pushed back in the middle of the cleanup.
+                    # Stop here rather than push it further.
+                    failed.append("(stopped — Instagram asked the bot to slow down)")
+                    break
                 name = str(row.get("username") or "")
                 pk = str(row.get("pk") or row.get("user_id") or "")
+
+                # Ask Instagram once more, right now. The list may be a
+                # few minutes old, and a person who followed back in the
+                # meantime must not be removed.
+                if verify and pk:
+                    try:
+                        following, followed_by = self.client.friendship_status(pk)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("could not verify %s: %s", name or pk, exc)
+                        following, followed_by = True, False
+                    if followed_by:
+                        skipped.append(f"@{name or pk} (they follow back now)")
+                        continue
+                    if not following:
+                        skipped.append(f"@{name or pk} (already unfollowed)")
+                        continue
+
                 try:
-                    # Prefer numeric pk. Never blocked by "already done" or hourly caps.
                     ok = self.client.unfollow_by_id(pk, name)
                 except Exception as exc:  # noqa: BLE001
+                    ok = False
                     failed.append(f"@{name or pk} ({type(exc).__name__})")
                     log.warning("unfollow failed for @%s (pk=%s): %s", name, pk, exc)
-                    ok = False
+
                 if ok:
                     done.append(name or pk)
-                    # Record for history only — never used to block this command
                     try:
                         if self.store is not None:
-                            self.store.record_action("unfollow", target=name or pk, detail="non-follower")
+                            self.store.record_action(
+                                "unfollow", target=name or pk, detail="non-follower"
+                            )
                     except Exception:  # noqa: BLE001
                         pass
-                else:
-                    if not any((name and name in f) or (pk and pk in f) for f in failed):
-                        failed.append(f"@{name or pk} (refused by Instagram)")
-                if gap_max > 0:
-                    time.sleep(gap_min + (time.time() % max(0.001, gap_max - gap_min)))
+                elif not any((name and name in f) or (pk and pk in f) for f in failed):
+                    failed.append(f"@{name or pk} (refused by Instagram)")
 
-            lines = [
-                f"✅ unfollowed {len(done)} / {len(targets)} account(s)",
-            ]
+                if progress is not None and (index % 5 == 0 or index == len(rows) - 1):
+                    progress(
+                        f"unfollowed {len(done)} of {len(rows)}"
+                        f"{f' · {len(failed)} refused' if failed else ''}"
+                    )
+
+                if gap_max > 0 and index < len(rows) - 1:
+                    time.sleep(human_gap(gap_min, gap_max))
+                if breather_every and (index + 1) % breather_every == 0 and index < len(rows) - 1:
+                    time.sleep(human_gap(breather_min, breather_max))
+
+            lines = [f"✅ unfollowed {len(done)} / {len(rows)} account(s)"]
+            if skipped:
+                lines.append(f"🙂 {len(skipped)} left alone: " + ", ".join(skipped[:10]))
+                if len(skipped) > 10:
+                    lines.append(f"… and {len(skipped) - 10} more")
             if failed:
                 lines.append(f"⚠️  {len(failed)} refused by Instagram: " + ", ".join(failed[:15]))
                 if len(failed) > 15:
                     lines.append(f"… and {len(failed) - 15} more")
-            return self._with_json("\n".join(lines), {"done": done, "failed": failed}, "unfollowers_done")
+            return self._with_json(
+                "\n".join(lines),
+                {"done": done, "failed": failed, "skipped": skipped},
+                "unfollowers_done",
+            )
 
         @self.register("engine", "which engine is working and how fast it is")
         def _engine(args, thread):
@@ -911,6 +1258,15 @@ class CommandRouter:
                     f"{counts['following']} following"
                 )
             return "\n".join(lines)
+
+        @self.register("jobs", "the background jobs that are running")
+        def _jobs(args, thread):
+            if self.jobs is None:
+                return "no job runner is attached"
+            jobs = self.jobs.list()[:15]
+            if not jobs:
+                return "no jobs have run yet"
+            return "\n".join(job.line() for job in jobs)
 
     # ---------------------------------------------------------------- notes
     def _register_notes(self) -> None:
@@ -1055,13 +1411,21 @@ class CommandRouter:
                 return "the queue is empty"
             return "\n".join(f"#{r['id']} {r['kind']} · {r['detail'] or ''}" for r in rows)
 
-        @self.register("cancel", "cancel a queued task: /cancel <id>")
+        @self.register("cancel", "cancel a running job or a queued task: /cancel <id>")
         def _cancel(args, thread):
             if not args:
-                raise CommandError("which task? /tasks lists them")
+                raise CommandError("which one? /jobs and /tasks list them")
+            if not str(args[0]).isdigit():
+                raise CommandError("the id is a number")
+            ident = int(args[0])
+            if self.jobs is not None:
+                job = self.jobs.get(ident)
+                if job is not None:
+                    job.cancel()
+                    return f"🚫 job #{ident} is stopping"
             if self.store is None:
-                return "no store attached"
-            ok = self.store.cancel_task(int(args[0]))
+                raise CommandError("no store attached")
+            ok = self.store.cancel_task(ident)
             return "✅ cancelled" if ok else "❌ no such task"
 
     # ------------------------------------------------------------------ ops

@@ -182,6 +182,7 @@ class FakeClient(BaseClient):
         return True
 
     def approve_request(self, thread_id: str) -> bool:
+        self.approved.append(thread_id)
         if thread_id in self._threads:
             self._threads[thread_id].pending = False
         return True
@@ -303,6 +304,57 @@ class FakeClient(BaseClient):
         if username:
             self._following.discard(username)
         return True
+
+    def friendship_status(self, user_id: str) -> tuple[bool, bool]:
+        """``(following, followed_by)`` taken from the fake graph."""
+        name = ""
+        for username, profile in self._profiles.items():
+            if str(profile.user_id) == str(user_id):
+                name = username
+                break
+        if not name:
+            return (False, False)
+        following = name in self._graph_following
+        followed_by = name in self._graph_followers
+        return (following, followed_by)
+
+    # ------------------------------------------------------------ the tray
+    def stories_tray(self, fill_items: bool = True) -> dict[str, list[Story]]:
+        """Everybody with a story — the shape the live client returns."""
+        return {
+            name: list(stories)
+            for name, stories in self._stories.items()
+            if stories
+        }
+
+    def tray_story_groups(self) -> dict[str, list[str]]:
+        """One tray call -> {username: [media id, ...]}."""
+        groups: dict[str, list[str]] = {}
+        for name, stories in self._stories.items():
+            if not stories:
+                continue
+            groups[name] = [s.pk for s in stories if s.pk]
+        return groups
+
+    def view_story_ids(self, media_ids: list[str]) -> bool:
+        """Mark a list of story media ids as seen."""
+        self.view_stories(media_ids)
+        return True
+
+    def view_tray_stories(self) -> tuple[int, int]:
+        """Mark every active story seen."""
+        pks = [s.pk for stories in self._stories.values() for s in stories]
+        self.view_stories(pks)
+        accounts = len([s for s in self._stories.values() if s])
+        return (len(pks), accounts)
+
+    def like_tray_stories(self) -> tuple[int, int]:
+        """Like every active story."""
+        pks = [s.pk for stories in self._stories.values() for s in stories]
+        for pk in pks:
+            self.like_story(pk)
+        accounts = len([s for s in self._stories.values() if s])
+        return (len(pks), accounts)
 
     # --------------------------------------------------------------- notes
     def notes(self) -> list[Note]:

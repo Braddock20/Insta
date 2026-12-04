@@ -43,6 +43,32 @@ from .store import Store, day_start, hour_start
 
 log = log.get(__name__)
 
+
+def human_gap(low: float, high: float) -> float:
+    """A pause that looks like a person's pause.
+
+    A flat random number between the two bounds is the shape of a
+    *script*: every wait is exactly as likely as every other one. A person
+    acts in bursts — three things quickly, then a longer stretch of
+    nothing. That is what a log-uniform distribution gives you: short
+    waits are common, long ones are rare, and the average lands in the
+    middle of the range you asked for.
+
+    It is the single cheapest thing in this file. There is no way to
+    prove that a pause pattern came from a person, but a pause pattern
+    with a long, thin tail is much harder to tell from one than a
+    metronome ever is.
+    """
+    low = max(0.0, float(low))
+    high = max(low, float(high))
+    if high <= 0:
+        return 0.0
+    if high == low:
+        return low
+    import math
+
+    return math.exp(random.uniform(math.log(max(0.05, low)), math.log(max(0.1, high))))
+
 KIND_REQUEST = "risk:request"
 KIND_REPLY = "risk:reply"
 KIND_VISIBLE = "risk:visible"

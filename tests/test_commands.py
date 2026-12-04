@@ -84,5 +84,6 @@ def test_a_post_is_liked(client, cfg):
 def test_every_registered_command_has_a_help_line(client, cfg):
     router = _router(client, cfg)
     for name in router.names():
-        entry = router._commands[name]
-        assert entry[0], f"/{name} has no help text"
+        # Long commands live in their own table, so ask the router
+        # instead of reaching into one of them.
+        assert router._help_of(name), f"/{name} has no help text"

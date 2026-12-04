@@ -31,9 +31,10 @@ import subprocess
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import log
 
@@ -62,6 +63,11 @@ class ListResult:
     error: str = ""
     errors: list[str] = field(default_factory=list)
     users: list[dict] = field(default_factory=list)
+    # False when the walk looks like it was cut short. A short list is not
+    # the truth, and everything that is computed from it has to say so.
+    complete: bool = True
+    # How many the profile claims there are — the cross-check.
+    expected: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +75,8 @@ class ListResult:
             "engine": self.engine,
             "kind": self.kind,
             "count": self.count,
+            "expected": self.expected,
+            "complete": self.complete,
             "pages": self.pages,
             "elapsed_ms": self.elapsed_ms,
             "path": self.path,
@@ -520,6 +528,39 @@ class BulkEngine:
             "fans_list": fans,
         }
 
+    def user_info(self, user_id: str) -> dict[str, Any]:
+        """One account, read straight from Instagram.
+
+        The Rust engine does it without building a Python object, which
+        is what makes asking about the friendship status of a few
+        hundred accounts affordable.
+        """
+        uid = str(user_id or "").strip()
+        if not uid:
+            return {}
+        if self.engine() != "rust" or not self._rust_ready():
+            return {}
+        binary = self.binary()
+        if binary is None:
+            return {}
+        try:
+            payload = self._call(
+                binary,
+                {
+                    "op": "user_info",
+                    "user_id": uid,
+                    "timeout": self._num("network.request_timeout", 20),
+                    "session": self.session(),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("the Rust user_info failed for %s: %s", uid, exc)
+            return {}
+        if not payload.get("ok"):
+            return {}
+        user = payload.get("user")
+        return user if isinstance(user, dict) else {}
+
     # -------------------------------------------------------------- actions
     def unfollow(self, targets: list[str], delay_ms: int = 0, concurrency: int = 1) -> dict[str, Any]:
         """Unfollow a list of user ids."""
@@ -631,6 +672,7 @@ class Scanner:
         kinds: tuple[str, ...] = ("followers", "following"),
         user_id: str = "",
         username: str = "",
+        progress: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Walk the lists, then work out the groups."""
         started = time.time()
@@ -653,7 +695,7 @@ class Scanner:
             previous_bulk = None
 
         try:
-            summary = self._walk(kinds, user_id, username, folder, risk)
+            summary = self._walk(kinds, user_id, username, folder, risk, progress)
         finally:
             if risk is not None and previous_bulk is not None:
                 risk.bulk = previous_bulk
@@ -679,6 +721,17 @@ class Scanner:
             out["following"] = int(getattr(me, "following_count", 0) or 0)
         return out
 
+    def _tolerance(self, expected: int) -> int:
+        """How far short of the profile count a list may be and still be right.
+
+        Instagram's own counter and its own list do not always agree to
+        the last one — private accounts, accounts that blocked you and
+        accounts Instagram hides from a list are counted in one place and
+        missing in the other. So a list is only called short when it is
+        short by more than a small margin.
+        """
+        return max(10, int(expected * 0.05))
+
     def _walk(
         self,
         kinds: tuple[str, ...],
@@ -686,6 +739,7 @@ class Scanner:
         username: str,
         folder: Path,
         risk=None,
+        progress: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """The work of a scan, with the bulk mode already switched on."""
         summary: dict[str, Any] = {
@@ -700,38 +754,45 @@ class Scanner:
 
         expected = self._expected_counts(kinds)
 
+        def one(kind: str):
+            if progress is not None:
+                progress(f"reading the {kind} list…")
+            return self._walk_one(kind, user_id, folder, risk, expected.get(kind, 0))
+
+        # The two lists are walked at the same time when the Rust engine is
+        # in charge. It is a separate process, so two walks do not fight
+        # over one session — and the scan takes half as long.
+        if len(kinds) > 1 and self.engine.engine() == "rust":
+            with ThreadPoolExecutor(max_workers=len(kinds)) as pool:
+                futures = {kind: pool.submit(one, kind) for kind in kinds}
+                results = {kind: fut.result() for kind, fut in futures.items()}
+        else:
+            results = {kind: one(kind) for kind in kinds}
+
         for kind in kinds:
-            path = folder / f"{kind}.jsonl"
-            result = self.engine.list_connections(kind, user_id, out=path, limit=0)
-            if result.ok and result.count == 0 and expected.get(kind, 0) > 0:
-                # An empty list from an account that has followers is not an
-                # answer, it is a failure. The other engine gets a turn
-                # before the bot tells anybody that there are zero.
-                log.warning(
-                    "the %s list came back empty and the profile says %s — trying Python",
-                    kind,
-                    expected[kind],
-                )
-                fallback = self.engine.list_connections_python(kind, user_id, out=path, limit=0)
-                if fallback.count > 0:
-                    result = fallback
-                elif not fallback.ok:
-                    result = fallback
-                else:
-                    summary.setdefault("warnings", []).append(
-                        f"the {kind} list came back empty although the profile says {expected[kind]}"
-                    )
+            result = results[kind]
             summary["lists"][kind] = result.as_dict()
             if not result.ok:
                 summary["ok"] = False
                 continue
+            if not result.complete:
+                summary["ok"] = False
+                summary.setdefault("warnings", []).append(
+                    f"the {kind} list came back with {result.count} of {result.expected} "
+                    "— Instagram may be hiding some of them"
+                )
             if risk is not None:
                 # The Rust engine does its own calls, so the budget has to
                 # be told about them by hand.
                 for _ in range(result.pages):
                     risk.note_request()
             if self.store is not None:
-                self.store.save_connections(kind, result.users)
+                # A complete list *replaces* the old one. An account that
+                # unfollowed you yesterday must not still be in the table.
+                if result.complete:
+                    self.store.replace_connections(kind, result.users)
+                else:
+                    self.store.save_connections(kind, result.users)
                 self.store.record_scan(
                     kind,
                     result.count,
@@ -739,6 +800,7 @@ class Scanner:
                     elapsed_ms=result.elapsed_ms,
                     user_id=user_id,
                     username=username,
+                    complete=result.complete,
                 )
 
         if "followers" in kinds and "following" in kinds:
@@ -763,6 +825,75 @@ class Scanner:
                     username=username,
                 )
         return summary
+
+
+    def _walk_one(
+        self,
+        kind: str,
+        user_id: str,
+        folder: Path,
+        risk=None,
+        expected: int = 0,
+    ) -> ListResult:
+        """Walk one list and check it against what the profile claims.
+
+        The check is the whole point. An account that shows 496 followers
+        and a list of 480 is a read that got cut short; an account that
+        shows 496 and a list of 496 is the truth. When the list looks
+        short, the *other* engine gets a turn — two implementations
+        reading the same endpoint usually disagree about where the truth
+        is, and the longer of the two is the better answer.
+        """
+        path = folder / f"{kind}.jsonl"
+        result = self.engine.list_connections(kind, user_id, out=path, limit=0)
+        result.expected = int(expected or 0)
+
+        if not result.ok:
+            result.complete = False
+            if expected:
+                # The fast engine failed. Try the reference implementation
+                # before telling anybody that the list is empty.
+                log.warning(
+                    "the %s list failed (%s) — trying the Python engine",
+                    kind,
+                    result.error,
+                )
+                fallback = self.engine.list_connections_python(kind, user_id, out=path, limit=0)
+                if fallback.ok and (fallback.count or not expected):
+                    fallback.expected = int(expected or 0)
+                    fallback.complete = self._looks_complete(fallback.count, expected)
+                    return fallback
+            return result
+
+        if self._looks_complete(result.count, expected):
+            result.complete = True
+            return result
+
+        # Short. Give the other engine a turn.
+        log.warning(
+            "the %s list has %d of the %d the profile claims — trying the Python engine",
+            kind,
+            result.count,
+            expected,
+        )
+        fallback = self.engine.list_connections_python(kind, user_id, out=None, limit=0)
+        fallback.expected = int(expected or 0)
+        if fallback.ok and fallback.count > result.count:
+            write_jsonl(path, fallback.users)
+            fallback.complete = self._looks_complete(fallback.count, expected)
+            return fallback
+        if not fallback.ok:
+            result.errors.append(fallback.error)
+        result.complete = False
+        return result
+
+    def _looks_complete(self, count: int, expected: int) -> bool:
+        """Does this list look like the whole list?"""
+        if not expected:
+            return True
+        if count <= 0:
+            return False
+        return count >= expected - self._tolerance(expected)
 
 
 # ------------------------------------------------------------------ helpers

@@ -57,14 +57,28 @@ speed:
   turbo: true
 
   # A pause between the pages of a scan, in milliseconds. Zero is the fast
-  # setting; a few hundred is the careful one.
-  request_delay_ms: 0
+  # setting; a few hundred is the careful one. Forty milliseconds is
+  # invisible in the total time and keeps the request rhythm from looking
+  # like a machine gun.
+  request_delay_ms: 40
 
 # The full picture of the account: every follower, every following, and
 # what falls out of the difference between the two.
 scan:
   # Where the lists are kept. Relative to the project folder.
   out_dir: "state/scan"
+
+# Long commands — a full scan, a cleanup — do not run inside the poll.
+# They run here instead, so the bot keeps answering while they work and
+# they report back into the chat as they go.
+jobs:
+  # How many long commands may run at the same time. Two or three is
+  # plenty: it keeps the number of simultaneous requests low, which is
+  # what the risk guard is for.
+  max_parallel: 3
+
+  # How often a running job posts its progress, in seconds.
+  progress_interval_seconds: 8
 
 # Removing the accounts that do not follow you back.
 unfollow:
@@ -89,9 +103,64 @@ unfollow:
   skip_verified: false
   skip_private: false
 
+  # Ask Instagram, right before each removal, whether that account still
+  # follows back. One extra request per account; it is what stops the bot
+  # from removing somebody who came back after the list was taken.
+  verify_first: true
+
+  # A longer pause every so many removals. A person works in bursts and
+  # then rests; a script that never rests is the thing that gets an
+  # account restricted.
+  breather_every: 25
+  breather_min: 25
+  breather_max: 75
+
 state:
   # The SQLite database: what has been answered, the counters, the queue.
   database: "state/igbot.db"
+
+# The request desk.
+#
+# Every message from somebody you do not follow lands in the
+# message-requests box — and that is also where collaboration invites
+# arrive. The desk watches that box on its own clock and accepts what
+# should be accepted, by itself.
+requests:
+  # The master switch. Accepting a request is visible to the sender, so
+  # this is the account owner's call.
+  auto_accept: true
+
+  # How often the requests inbox is looked at, in seconds.
+  every_seconds: 20
+
+  # Only accept requests that read like a collaboration (the word
+  # "collab", "colaboration", "creator", "partnership" and friends).
+  # Off means every message request is accepted — which is what a
+  # collaboration invite looks like from the inside anyway.
+  only_collab: false
+
+  # Only accept requests from people you already follow.
+  following_only: false
+
+  # Words that make a request count as a collaboration. Leave empty to
+  # use the built-in list.
+  collab_keywords: []
+
+  # Names that are never accepted, separated by commas.
+  block_list: ""
+
+  # How many requests may be accepted in one hour.
+  max_per_hour: 20
+
+  # How many requests are read per pass.
+  amount: 20
+
+  # The pause between two acceptances, in seconds.
+  gap_min: 4
+  gap_max: 12
+
+  # Say so in the note-to-self conversation when one is accepted.
+  notify: true
 
 behaviour:
   # How often to check the inbox, in seconds. The push channel is the fast

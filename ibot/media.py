@@ -153,24 +153,59 @@ class MediaBot:
         return found
 
     def auto_view_stories(self, usernames: list[str] | None = None) -> int:
-        """View every active story via the tray — Baileys-style, no following walk."""
+        """View every active story via the tray — Baileys-style, no following walk.
+
+        The tray is one request, so the whole tray is marked seen in one
+        go. The caps are per account, though, so each account is checked
+        *before* its stories are in the batch. That is the difference
+        between a fast path that respects the budget and a fast path
+        that burns the day's allowance in a single call.
+        """
         if not self._enabled("view"):
             return 0
-        # Prefer dedicated tray helper
-        if hasattr(self.client, "view_tray_stories") and usernames is None:
-            viewed, accounts = self.client.view_tray_stories()
-            if viewed:
-                log.info("tray: viewed %d stories from %d accounts", viewed, accounts)
-                if self.guardrails is not None:
-                    self.guardrails.record_action("story_view", target="tray", detail=f"{viewed} stories")
-            return viewed
-        # Optional filter path
-        found = self.stories_of(usernames)
-        all_pks = [s.pk for stories in found.values() for s in stories if s.pk]
-        if all_pks and self.client.view_stories(all_pks):
-            log.info("viewed %d stories from %d accounts", len(all_pks), len(found))
-            return len(all_pks)
-        return 0
+
+        groups: dict[str, list[str]] = {}
+        grouper = getattr(self.client, "tray_story_groups", None)
+        if callable(grouper) and usernames is None:
+            try:
+                groups = grouper() or {}
+            except Exception as exc:  # noqa: BLE001
+                log.debug("the story tray failed: %s", exc)
+                groups = {}
+        if not groups:
+            found = self.stories_of(usernames)
+            groups = {
+                name: [s.pk for s in stories if s.pk]
+                for name, stories in found.items()
+            }
+
+        allowed_names: list[str] = []
+        allowed_pks: list[str] = []
+        for name, ids in groups.items():
+            if not ids:
+                continue
+            if self._allowed("story_view", name):
+                allowed_names.append(name)
+                allowed_pks.extend(ids)
+        if not allowed_pks:
+            return 0
+
+        viewer = getattr(self.client, "view_story_ids", None)
+        ok = (
+            bool(viewer(allowed_pks))
+            if callable(viewer)
+            else self.client.view_stories(allowed_pks)
+        )
+        if not ok:
+            return 0
+
+        for name in allowed_names:
+            if self.guardrails is not None:
+                self.guardrails.record_action(
+                    "story_view", target=name, detail=f"{len(groups.get(name, []))} stories"
+                )
+        log.info("tray: viewed %d stories from %d accounts", len(allowed_pks), len(groups))
+        return len(allowed_pks)
 
     def _seen_story_pks(self) -> set[str]:
         if self.store is None:
@@ -201,6 +236,8 @@ class MediaBot:
         count = 0
         new_pks: list[str] = []
         for name, stories in tray.items():
+            if not self._allowed("story_like", name):
+                continue
             for story in stories:
                 if not story.pk or story.pk in already:
                     continue

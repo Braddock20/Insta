@@ -105,6 +105,31 @@ CREATE TABLE IF NOT EXISTS scans (
     elapsed_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_scans_ts ON scans(ts);
+
+-- The background jobs. A job is a long command that runs beside the
+-- inbox instead of inside it, so ``/jobs`` can show what is running.
+CREATE TABLE IF NOT EXISTS jobs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         REAL NOT NULL,
+    kind       TEXT NOT NULL,
+    label      TEXT,
+    thread_id  TEXT,
+    status     TEXT NOT NULL DEFAULT 'queued',
+    progress   TEXT,
+    result     TEXT,
+    error      TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_jobs_ts ON jobs(ts);
+
+-- Every message request the desk accepted. The thread id is the key, so a
+-- request is never accepted twice even if Instagram keeps offering it.
+CREATE TABLE IF NOT EXISTS accepted_requests (
+    thread_id TEXT PRIMARY KEY,
+    ts        REAL NOT NULL,
+    username  TEXT,
+    detail    TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_accepted_ts ON accepted_requests(ts);
 """
 
 
@@ -131,7 +156,44 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    # -------------------------------------------------------------- migrate
+    def _migrate(self) -> None:
+        """Add the columns that later versions of the bot need.
+
+        SQLite cannot add a column with ``CREATE TABLE IF NOT EXISTS``, so
+        an old database keeps the old shape. This adds the missing columns
+        in place, which is all the schema ever needed — no data is touched.
+        """
+        wanted = {
+            "scans": {
+                "complete": "INTEGER NOT NULL DEFAULT 1",
+            },
+            "connections": {
+                "is_private": "INTEGER NOT NULL DEFAULT 0",
+                "is_verified": "INTEGER NOT NULL DEFAULT 0",
+                "follower_rank": "INTEGER NOT NULL DEFAULT -1",
+                "following_rank": "INTEGER NOT NULL DEFAULT -1",
+            },
+        }
+        for table, columns in wanted.items():
+            try:
+                rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            except sqlite3.Error:
+                continue
+            have = {str(row[1]) for row in rows}
+            if not have:
+                continue
+            for name, spec in columns.items():
+                if name in have:
+                    continue
+                try:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {spec}")
+                except sqlite3.Error as exc:
+                    log_missing = f"could not add {table}.{name}: {exc}"
+                    print(log_missing)
 
     # ------------------------------------------------------------------ events
     def has_fingerprint(self, fingerprint: str) -> bool:
@@ -380,11 +442,41 @@ class Store:
         ``kind`` is ``followers`` or ``following``. The other flag is left
         alone, so a follower scan never wipes the "following" half of the
         picture.
+
+        This one *adds*. Use :meth:`replace_connections` when the list is
+        the whole truth and the accounts that are missing from it have to go.
         """
-        column = "follower" if kind.startswith("follow") and kind.endswith("ers") else "following"
+        return self._write_connections(kind, users, now, replace=False)
+
+    def replace_connections(
+        self, kind: str, users: Iterable[dict], now: float | None = None
+    ) -> int:
+        """Replace one half of the graph with a fresh list.
+
+        The old half is cleared first. This is the difference between an
+        accurate picture and a stale one: an account that unfollowed you
+        yesterday is still sitting in the table as a follower, so the
+        "who does not follow me back" answer is built on last week's
+        picture and the bot unfollows people who never stopped following.
+
+        The other half of the graph is not touched — a follower scan must
+        not wipe what is known about who you follow.
+        """
+        return self._write_connections(kind, users, now, replace=True)
+
+    def _write_connections(
+        self,
+        kind: str,
+        users: Iterable[dict],
+        now: float | None,
+        replace: bool,
+    ) -> int:
+        followers = kind.startswith("follow") and kind.endswith("ers")
+        column = "follower" if followers else "following"
+        rank_column = "follower_rank" if followers else "following_rank"
         stamp = now if now is not None else time.time()
         rows = []
-        for user in users or []:
+        for rank, user in enumerate(users or []):
             pk = str(user.get("pk") or user.get("user_id") or "")
             if not pk:
                 continue
@@ -393,22 +485,36 @@ class Store:
                     pk,
                     str(user.get("username") or ""),
                     str(user.get("full_name") or ""),
-                    1 if column == "follower" else 0,
-                    1 if column == "following" else 0,
+                    1 if user.get("is_private") else 0,
+                    1 if user.get("is_verified") else 0,
+                    1 if followers else 0,
+                    1 if not followers else 0,
+                    rank if followers else -1,
+                    rank if not followers else -1,
                     stamp,
                 )
             )
-        if not rows:
+        if not rows and not replace:
             return 0
         with self._lock:
-            self._conn.executemany(
-                "INSERT INTO connections (pk, username, full_name, follower, following, seen_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(pk) DO UPDATE SET "
-                "username=excluded.username, full_name=excluded.full_name, "
-                f"{column}=1, seen_at=excluded.seen_at",
-                rows,
-            )
+            if replace:
+                # Everybody who was in the old list and is not in the new
+                # one is no longer part of it.
+                self._conn.execute(f"UPDATE connections SET {column}=0")
+            if rows:
+                # Only the columns of *this* side are written. The other
+                # side of the graph keeps whatever the last scan found.
+                self._conn.executemany(
+                    "INSERT INTO connections (pk, username, full_name, is_private, "
+                    "is_verified, follower, following, follower_rank, following_rank, seen_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(pk) DO UPDATE SET "
+                    "username=excluded.username, full_name=excluded.full_name, "
+                    "is_private=excluded.is_private, is_verified=excluded.is_verified, "
+                    f"{column}=excluded.{column}, {rank_column}=excluded.{rank_column}, "
+                    "seen_at=excluded.seen_at",
+                    rows,
+                )
             self._conn.commit()
         return len(rows)
 
@@ -452,13 +558,28 @@ class Store:
         elapsed_ms: int = 0,
         user_id: str = "",
         username: str = "",
+        complete: bool = True,
     ) -> None:
-        """Note that a scan happened."""
+        """Note that a scan happened.
+
+        ``complete`` says whether the list that was walked was the whole
+        list. An incomplete scan is recorded as such, so the graph is not
+        treated as the truth when the walk was cut short.
+        """
         with self._lock:
             self._conn.execute(
-                "INSERT INTO scans (ts, kind, user_id, username, count, engine, elapsed_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (time.time(), kind, user_id, username, int(count), engine, int(elapsed_ms)),
+                "INSERT INTO scans (ts, kind, user_id, username, count, engine, elapsed_ms, complete) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    time.time(),
+                    kind,
+                    user_id,
+                    username,
+                    int(count),
+                    engine,
+                    int(elapsed_ms),
+                    1 if complete else 0,
+                ),
             )
             self._conn.commit()
 
@@ -472,6 +593,72 @@ class Store:
             else:
                 row = self._conn.execute("SELECT * FROM scans ORDER BY ts DESC LIMIT 1").fetchone()
         return dict(row) if row else None
+
+    # ------------------------------------------------------------------ jobs
+    def save_job(self, job: dict[str, Any]) -> None:
+        """Remember a background job."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO jobs (ts, kind, label, thread_id, status, progress, result, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "status=excluded.status, progress=excluded.progress, "
+                "result=excluded.result, error=excluded.error",
+                (
+                    float(job.get("created_at") or time.time()),
+                    str(job.get("kind") or ""),
+                    str(job.get("label") or ""),
+                    str(job.get("thread_id") or ""),
+                    str(job.get("status") or "queued"),
+                    str(job.get("progress") or ""),
+                    str(job.get("result") or ""),
+                    str(job.get("error") or ""),
+                ),
+            )
+            self._conn.commit()
+
+    def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """The most recent jobs, newest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs ORDER BY ts DESC, id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------ accepted requests
+    def record_request_accepted(
+        self, thread_id: str, username: str = "", detail: str = ""
+    ) -> None:
+        """Write down that a message request was accepted."""
+        if not thread_id:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO accepted_requests (thread_id, ts, username, detail) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(thread_id) DO UPDATE SET "
+                "ts=excluded.ts, username=excluded.username, detail=excluded.detail",
+                (str(thread_id), time.time(), str(username or ""), str(detail or "")),
+            )
+            self._conn.commit()
+
+    def request_accepted(self, thread_id: str) -> bool:
+        """True when this request was already accepted."""
+        if not thread_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM accepted_requests WHERE thread_id = ? LIMIT 1", (str(thread_id),)
+            ).fetchone()
+        return row is not None
+
+    def accepted_requests(self, limit: int = 50) -> list[dict[str, Any]]:
+        """The accepted requests, newest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM accepted_requests ORDER BY ts DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     # ---------------------------------------------------------------------- kv
 

@@ -399,24 +399,31 @@ def cmd_watch(args) -> int:
     # The control API runs in the same process as the bot, so a platform
     # health check has something to talk to and one command is enough to
     # run the whole thing.
-    if bool(cfg.get("api.enabled", False)):
-        from .api import APIContext, serve, token_from_env
+    #
+    # The server always starts, even when the API is switched off: a port
+    # that answers /api/health is worth more than a closed one, and
+    # without a token every other route stays closed anyway.
+    from .api import APIContext, serve, token_from_env
 
-        port = _api_port(cfg)
-        ctx = APIContext(
-            cfg=cfg,
-            store=store,
-            guardrails=guardrails,
-            token=token_from_env(),
-            started_at=time.time(),
-            session_state=session.health,
-            log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
-        )
-        httpd = serve(ctx, port=port)
-        import threading
+    port = _api_port(cfg)
+    api_enabled = bool(cfg.get("api.enabled", False))
+    ctx = APIContext(
+        cfg=cfg,
+        store=store,
+        guardrails=guardrails,
+        token=token_from_env() if api_enabled else "",
+        started_at=time.time(),
+        session_state=session.health,
+        log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
+    )
+    httpd = serve(ctx, port=port)
+    import threading
 
-        threading.Thread(target=httpd.serve_forever, name="api", daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, name="api", daemon=True).start()
+    if api_enabled:
         print(f"🌐 the control API is listening on port {port}")
+    else:
+        print(f"🩺 the health endpoint is listening on port {port} (the API is off)")
 
     if bool(cfg.get("keepalive.enabled", False)):
         port = _api_port(cfg)

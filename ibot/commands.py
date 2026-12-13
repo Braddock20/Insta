@@ -804,6 +804,8 @@ class CommandRouter:
     def _register_following(self) -> None:
         @self.register("follow", "follow someone: /follow @user")
         def _follow(args, thread):
+            if not self._flag("follow.enabled", True):
+                raise CommandError("following is switched off (follow.enabled is false)")
             user = self._target_user(args)
             if not self._allowed("follow", user):
                 return "⏳ the daily follow budget is used up"
@@ -815,6 +817,8 @@ class CommandRouter:
 
         @self.register("unfollow", "unfollow someone: /unfollow @user")
         def _unfollow(args, thread):
+            if not self._flag("unfollow.enabled", True):
+                raise CommandError("unfollowing is switched off (unfollow.enabled is false)")
             user = self._target_user(args)
             if not self._allowed("unfollow", user):
                 return "⏳ the daily unfollow budget is used up"
@@ -1121,6 +1125,8 @@ class CommandRouter:
             whitelist is honoured.
             """
             opts = self._options(args)
+            if not self._flag("steal.enabled", True):
+                raise CommandError("following other accounts' followers is switched off (steal.enabled is false)")
             user = ""
             for arg in args:
                 if not str(arg).startswith("--") and not self._is_count(arg):

@@ -174,6 +174,17 @@ def test_steal_never_follows_the_accounts_you_already_follow(router, client):
     assert "@alice" not in answer
 
 
+def test_the_switches_are_honoured(router, client, cfg):
+    cfg.set("follow.enabled", False)
+    cfg.set("unfollow.enabled", False)
+    cfg.set("steal.enabled", False)
+    assert "switched off" in router.run("/follow bob")
+    assert "switched off" in router.run("/unfollow bob")
+    assert "switched off" in router.run("/steal mallory")
+    assert client.followed == []
+    assert client.unfollowed == []
+
+
 def test_the_action_caps_are_respected(router, client, cfg):
     cfg.set("behaviour.action_caps", {"follow": {"hourly": 0, "daily": 1}, "unfollow": {"hourly": 0, "daily": 0}})
     router.run("/follow bob")

@@ -31,6 +31,7 @@ makes the account look like one phone that never went away.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import time
@@ -103,6 +104,27 @@ class AppIdentity:
             "app_version": self.version,
             "version_code": self.version_code,
         }
+
+
+def _family_id(seed: str) -> str:
+    """The family device id of a phone, the same on every machine.
+
+    The phone is the one the cookie belongs to, so the other two ids of
+    it are worked out from the cookie as well. That matters because the
+    service runs on a disk that does not survive a deploy: an id that is
+    remembered in a file is a new id every time the container is replaced,
+    and a phone that changes its id when it restarts is not one phone.
+
+    These are identifiers, not secrets, so the cheap hashes are the right
+    tool.
+    """
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return f"{digest[0:8]}-{digest[8:12]}-4{digest[13:16]}-8{digest[17:20]}-{digest[20:32]}"
+
+
+def _android_id(seed: str) -> str:
+    """The android id of that phone - sixteen hex characters, like the app."""
+    return "android-" + hashlib.md5(seed.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -285,18 +307,25 @@ class ProtocolManager:
         saved = self.state.device
         ig_did = str(cookies.get("ig_did") or "").strip()
         mid = str(cookies.get("mid") or "").strip()
+        # The seed of the phone. When the cookie knows the device id, that
+        # is the seed - and then every id of the phone is worked out from
+        # it, so the phone is the same on every machine and after every
+        # restart, even when the disk does not survive the deploy.
+        seed = ig_did or saved.uuid
         device = DeviceIdentity(
             uuid=ig_did or saved.uuid,
-            phone_id=saved.phone_id,
-            android_device_id=saved.android_device_id,
+            phone_id=_family_id(seed) if seed else saved.phone_id,
+            android_device_id=_android_id(seed) if seed else saved.android_device_id,
             mid=mid or saved.mid,
         )
         if not device.uuid:
             device.uuid = str(uuid4())
+            device.phone_id = _family_id(device.uuid)
+            device.android_device_id = _android_id(device.uuid)
         if not device.phone_id:
-            device.phone_id = str(uuid4())
+            device.phone_id = _family_id(device.uuid)
         if not device.android_device_id:
-            device.android_device_id = "android-" + uuid4().hex[:16]
+            device.android_device_id = _android_id(device.uuid)
         if device != saved:
             self.state.device = device
             self._save()

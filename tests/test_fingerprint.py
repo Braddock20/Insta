@@ -85,6 +85,21 @@ def test_the_phone_is_the_same_one_tomorrow(cfg):
     assert again.android_device_id == first.android_device_id
 
 
+def test_the_phone_survives_a_lost_file(cfg, tmp_path):
+    """The service runs on a disk that does not survive a deploy.
+
+    An id that is only remembered in a file is a new id every time the
+    container is replaced, and a phone that changes its id when it
+    restarts is not one phone. The ids are worked out from the cookie.
+    """
+    first = ProtocolManager(cfg).device_identity({"ig_did": IG_DID})
+    # A fresh process on a fresh disk: nothing remembered, only the cookie.
+    fresh = ProtocolManager(cfg).device_identity({"ig_did": IG_DID})
+    assert fresh.uuid == first.uuid
+    assert fresh.phone_id == first.phone_id
+    assert fresh.android_device_id == first.android_device_id
+
+
 def test_the_phone_goes_on_the_client(cfg):
     client = FakeClient()
     client.cl = type("Cl", (), {"settings": {}, "uuid": "", "phone_id": ""})()

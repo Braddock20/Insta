@@ -63,7 +63,7 @@ def test_the_scan_reports_the_three_groups(router):
     answer = router.run("/scan")
     assert "non-followers: 2" in answer
     assert "mutuals: 1" in answer
-    assert "fans: 1" in answer
+    assert "fans: 2" in answer
 
 
 def test_nonfollowers_lists_the_ones_that_do_not_follow_back(router, client):

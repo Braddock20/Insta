@@ -200,6 +200,26 @@ class SessionManager:
                 out[name] = str(cookie.get("value") or "")
         return out
 
+    def _put_the_real_token(self, client) -> None:
+        """Give the client the csrf token the cookie came with.
+
+        The library makes one up when the cookie jar has none, and a made
+        up token in a request header is a small lie - the kind that
+        Instagram notices. The cookie knows the real one, so the real one
+        is put back.
+        """
+        token = str(self._cookie_map().get("csrftoken") or "")
+        if not token:
+            return
+        try:
+            client.private.cookies.set("csrftoken", token)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client._token = token
+        except Exception:  # noqa: BLE001
+            pass
+
     def _sign_in_with_cookie_alone(self, client, sid: str) -> str:
         """Sign in with nothing but the cookie.
 
@@ -236,7 +256,7 @@ class SessionManager:
             if token:
                 client.private.cookies.set("csrftoken", token)
                 try:
-                    client.token = token
+                    client._token = token
                 except Exception:  # noqa: BLE001
                     pass
             client.private.headers.update(client.base_headers)
@@ -407,6 +427,7 @@ class SessionManager:
                     self.mark_dead(f"the session cookie was refused: {exc}")
                     log.warning("session cookie login failed: %s", exc)
             if client.user_id:
+                self._put_the_real_token(client)
                 self.mark_alive()
                 self._status = SessionStatus(
                     ok=True,

@@ -206,6 +206,29 @@ def test_the_installer_saves_the_cookie_and_signs_in(cfg, monkeypatch):
     assert manager._sessionid() == "57014374477:x:27:y"
 
 
+def test_the_real_csrf_token_goes_into_the_jar(cfg, monkeypatch):
+    """The library makes up a csrf token; the cookie knows the real one."""
+    monkeypatch.setenv("IGBOT_SESSIONID", "csrftoken=REAL; sessionid=57014374477:x:27:y")
+    manager = SessionManager(cfg)
+
+    class _Private:
+        def __init__(self):
+            self.cookies = {}
+
+        def set(self, name, value):
+            self.cookies[name] = value
+
+    class _Client:
+        def __init__(self):
+            self.private = _Private()
+            self._token = "made-up"
+
+    client = _Client()
+    manager._put_the_real_token(client)
+    assert client.private.cookies["csrftoken"] == "REAL"
+    assert client._token == "REAL"
+
+
 def test_the_api_takes_a_new_cookie(cfg):
     """The cookie can be posted, so a new one never needs a redeploy."""
     from ibot.api import APIContext, serve

@@ -54,8 +54,13 @@ def turbo(client):
     for owner, attr, value in (
         (private, "request_timeout", 0),
         (private, "timeout", 0),
-        (private, "delay_range", [0, 0]),
-        (client, "delay_range", [0, 0]),
+        # Not zero. A pause of exactly zero milliseconds, over and over,
+        # is a machine's fingerprint — the app never asks for two things
+        # in the same millisecond, and neither should the bot. Twenty
+        # milliseconds is invisible in the total and keeps the rhythm
+        # human.
+        (private, "delay_range", [0.02, 0.08]),
+        (client, "delay_range", [0.02, 0.08]),
     ):
         if owner is None:
             continue

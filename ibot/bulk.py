@@ -232,24 +232,45 @@ class BulkEngine:
             app_id = ""
         if not app_id:
             app_id = DEFAULT_APP_ID
-        # The cookies the private API needs, and the device identity that
-        # goes with them.
+        # The whole cookie jar, the way the app sends it.
         #
-        # ``ds_user_id`` is left out on purpose: it makes Instagram answer
-        # HTTP 403 ("something went wrong") on the friendships endpoints,
-        # and the engine does not need it.
-        #
-        # ``ig_did`` and ``mid`` are kept, and that matters: the engine
-        # makes its requests without the signature instagrapi adds, so if
-        # it also dropped the device identity, Instagram would see two
-        # different phones using one session — the shape of traffic that
-        # gets an account restricted. Same cookies, same device: one
-        # phone, two ways of talking to it.
-        cookie = "; ".join(
-            f"{name}={cookies[name]}"
-            for name in ("sessionid", "csrftoken", "ig_did", "mid")
-            if cookies.get(name)
-        )
+        # The engine used to send only two cookies and no device headers.
+        # That is a request from a stranger who happens to hold the same
+        # sessionid — and it is the shape of traffic Instagram flags in
+        # minutes. The jar and the headers below come straight from the
+        # live client, so the engine is the same phone, talking with the
+        # same words, at the same speed as the library.
+        cookie = "; ".join(f"{name}={value}" for name, value in cookies.items() if value)
+
+        # The device headers of the live client: device id, android id,
+        # family device id, timezone, capabilities, the nav chain, the
+        # app version and the rest.
+        headers: dict[str, str] = {}
+        private = getattr(client, "private", None)
+        try:
+            for name, value in (getattr(private, "headers", None) or {}).items():
+                headers[str(name)] = str(value)
+        except Exception:  # noqa: BLE001
+            headers = {}
+
+        # The Authorization header and the device identity for the action
+        # payloads.
+        authorization = ""
+        try:
+            authorization = str(getattr(client, "authorization", "") or "")
+        except Exception:  # noqa: BLE001
+            authorization = ""
+        if not authorization:
+            # The library keeps the Authorization header with the rest of
+            # the session headers, and it is only filled in after the
+            # login. Read it from there when the property is empty.
+            for name, value in headers.items():
+                if name.lower() == "authorization":
+                    authorization = value
+                    break
+        uuid = str(getattr(client, "uuid", "") or "")
+        device_id = str(getattr(client, "android_device_id", "") or "")
+        own_user_id = str(getattr(client, "user_id", "") or "")
         proxy = str(self.cfg.get("network.proxy", "") if self.cfg else "") or ""
         return {
             "sessionid": cookies.get("sessionid", ""),
@@ -259,6 +280,11 @@ class BulkEngine:
             "ig_www_claim": claim,
             "cookie": cookie,
             "proxy": proxy,
+            "headers": headers,
+            "authorization": authorization,
+            "uuid": uuid,
+            "device_id": device_id,
+            "own_user_id": own_user_id,
         }
 
     def _rust_ready(self) -> bool:
@@ -342,6 +368,12 @@ class BulkEngine:
             "count": self._num("speed.page_size", 200),
             "max_pages": 0,
             "delay_ms": self._num("speed.request_delay_ms", 0),
+            # A longer pause every so many pages. Instagram hands this
+            # endpoint back twenty-five names at a time, so a big account
+            # is hundreds of pages, and asking for them all in a row is a
+            # machine scrolling.
+            "breather_every": self._num("speed.page_breather_every", 20),
+            "breather_ms": self._num("speed.page_breather_ms", 3000),
             "timeout": self._num("network.request_timeout", 20),
             "session": self.session(),
         }
@@ -760,6 +792,22 @@ class Scanner:
             username = username or self.client.whoami().username
             user_id = self.client.user_id(username)
 
+        # A picture that was taken a minute ago is still a picture.
+        #
+        # Walking a list of six thousand followers is thirty requests, and
+        # a cleanup used to walk it twice in a row — once for the command
+        # and once to be sure. The second walk is the one that gets an
+        # account noticed: the same pages, asked for again, a few seconds
+        # later. So the fresh result is kept, and the second walk does not
+        # happen.
+        fresh = self._recent_scan(kinds)
+        if fresh is not None:
+            log.info("the picture is %d seconds old — not walking it again", fresh["age"])
+            summary = fresh["summary"]
+            summary["reused"] = True
+            summary["elapsed_ms"] = int((time.time() - started) * 1000)
+            return summary
+
         risk = getattr(self.client, "risk", None)
         if risk is not None:
             if risk.in_safe_mode():
@@ -778,7 +826,51 @@ class Scanner:
                 risk.bulk = previous_bulk
 
         summary["elapsed_ms"] = int((time.time() - started) * 1000)
+        self._remember_scan(summary, kinds)
         return summary
+
+    def _remember_scan(self, summary: dict[str, Any], kinds: tuple[str, ...]) -> None:
+        """Keep the summary, so the next scan can reuse it."""
+        if self.store is None:
+            return
+        try:
+            self.store.kv_set("scan:ts", str(time.time()))
+            self.store.kv_set("scan:kinds", ",".join(kinds))
+            self.store.kv_set("scan:summary", json.dumps(summary, default=str))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not keep the scan summary: %s", exc)
+
+    def _recent_scan(self, kinds: tuple[str, ...]) -> dict[str, Any] | None:
+        """The summary of a scan that is still fresh enough to use."""
+        if self.store is None:
+            return None
+        minutes = 0
+        try:
+            minutes = int(self.cfg.get("speed.scan_reuse_minutes", 15) or 0) if self.cfg else 15
+        except (TypeError, ValueError):
+            minutes = 15
+        if minutes <= 0:
+            return None
+        try:
+            raw_ts = self.store.kv_get("scan:ts", 0)
+            raw_kinds = str(self.store.kv_get("scan:kinds", "") or "")
+            raw_summary = self.store.kv_get("scan:summary", "") or ""
+        except Exception:  # noqa: BLE001
+            return None
+        if not raw_ts or not raw_summary:
+            return None
+        if set(n for n in raw_kinds.split(",") if n) != set(kinds):
+            return None
+        age = time.time() - float(raw_ts or 0)
+        if age > minutes * 60:
+            return None
+        try:
+            summary = json.loads(raw_summary)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(summary, dict):
+            return None
+        return {"summary": summary, "age": int(age)}
 
     def _expected_counts(self, kinds: tuple[str, ...]) -> dict[str, int]:
         """How many followers/following the profile says there are.

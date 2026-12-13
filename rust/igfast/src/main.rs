@@ -53,6 +53,25 @@ struct Session {
     cookie: String,
     #[serde(default)]
     proxy: String,
+    /// The device headers of the live client — the same phone.
+    ///
+    /// This is the whole difference between the engine looking like the
+    /// library and looking like a stranger who stole a cookie: device
+    /// id, android id, family device id, timezone, capabilities, the nav
+    /// chain, the app version and the rest.
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    /// The Authorization header of the live client.
+    #[serde(default)]
+    authorization: String,
+    /// The device uuid and the android device id, for the action payloads.
+    #[serde(default)]
+    uuid: String,
+    #[serde(default)]
+    device_id: String,
+    /// Our own user id, for the action payloads.
+    #[serde(default)]
+    own_user_id: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -70,8 +89,6 @@ struct Request {
     #[serde(default)]
     targets: Vec<String>,
     #[serde(default)]
-    media_ids: Vec<String>,
-    #[serde(default)]
     out: String,
     #[serde(default)]
     count: usize,
@@ -83,8 +100,12 @@ struct Request {
     max_pages: usize,
     #[serde(default)]
     delay_ms: u64,
+    /// A longer pause every so many pages.
     #[serde(default)]
-    container_module: String,
+    breather_every: usize,
+    /// How long that longer pause is, in milliseconds.
+    #[serde(default)]
+    breather_ms: u64,
     #[serde(default)]
     follower_file: String,
     #[serde(default)]
@@ -179,6 +200,27 @@ impl Engine {
 
     fn with_headers(&self, mut req: ureq::Request) -> ureq::Request {
         let s = &self.session;
+
+        // The device headers of the live client, first. Everything the app
+        // would send about itself, so the engine is the same phone and not
+        // a second device that happens to share a cookie.
+        for (name, value) in s.headers.iter() {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "content-type"
+                    | "content-length"
+                    | "accept-encoding"
+                    | "connection"
+                    | "authorization"
+                    | "x-pigeon-rawclienttime"
+            ) {
+                continue;
+            }
+            req = req.set(name.as_str(), value.as_str());
+        }
+
         if !s.user_agent.is_empty() {
             req = req.set("User-Agent", &s.user_agent);
         }
@@ -191,6 +233,16 @@ impl Engine {
         if !s.ig_www_claim.is_empty() {
             req = req.set("X-IG-WWW-Claim", &s.ig_www_claim);
         }
+        if !s.authorization.is_empty() {
+            req = req.set("Authorization", &s.authorization);
+        }
+        // The client time is fresh on every request. The app never sends
+        // the same one twice, and a frozen clock is a machine.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        req = req.set("X-Pigeon-Rawclienttime", &format!("{now:.3}"));
         let cookie = if !s.cookie.is_empty() {
             s.cookie.clone()
         } else {
@@ -295,6 +347,8 @@ fn walk(
     count: usize,
     max_pages: usize,
     delay_ms: u64,
+    breather_every: usize,
+    breather_ms: u64,
     sink: &Mutex<Option<BufWriter<File>>>,
     errors: &Mutex<Vec<String>>,
     seen: &Mutex<HashMap<String, User>>,
@@ -385,7 +439,16 @@ fn walk(
             _ => break,
         }
         if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
+            std::thread::sleep(Duration::from_millis(jitter(delay_ms)));
+        }
+        // Every so many pages, a longer pause.
+        //
+        // Instagram hands this endpoint back twenty-five names at a
+        // time, so a big account is hundreds of pages. Asking for them
+        // all in a row is a machine scrolling; a person scrolls, looks
+        // at what is on the screen, and scrolls again.
+        if breather_every > 0 && pages > 0 && pages % breather_every == 0 {
+            std::thread::sleep(Duration::from_millis(jitter(breather_ms.max(1))));
         }
     }
     (written, pages)
@@ -434,15 +497,81 @@ fn write_users(path: &str, users: &[User]) {
 // ------------------------------------------------------------------ actions
 
 fn do_unfollow(engine: &Engine, target: &str) -> Result<(), String> {
-    let url = format!("{API}/friendships/unfollow/{target}/");
-    let body = format!("user_id={target}&radio_type=wifi-none");
+    let url = format!("{API}/friendships/destroy/{target}/");
+    let body = action_body(engine, target, false);
     engine.post_form(&url, &body).map(|_| ())
 }
 
 fn do_follow(engine: &Engine, target: &str) -> Result<(), String> {
-    let url = format!("{API}/friendships/{target}/follow/");
-    let body = format!("user_id={target}&radio_type=wifi-none");
+    let url = format!("{API}/friendships/create/{target}/");
+    let body = action_body(engine, target, true);
     engine.post_form(&url, &body).map(|_| ())
+}
+
+/// The body an action carries, in the shape the app sends it.
+///
+/// The fields are the ones the library sends, the signature is the one
+/// the library sends, and the body is wrapped the way the library wraps
+/// it: `signed_body=SIGNATURE.<the json>`. An action that arrives in
+/// any other shape is an action that did not come from the app.
+fn action_body(engine: &Engine, target: &str, follow: bool) -> String {
+    let s = &engine.session;
+    let mut fields = format!(
+        "{{\"user_id\":\"{}\",\"_uid\":\"{}\",\"radio_type\":\"wifi-none\"",
+        json_str(target),
+        json_str(&s.own_user_id)
+    );
+    if follow {
+        fields.push_str(",\"include_follow_friction_check\":\"1\"");
+    }
+    fields.push_str(",\"container_module\":\"profile\"");
+    if !s.uuid.is_empty() {
+        fields.push_str(&format!(",\"_uuid\":\"{}\"", json_str(&s.uuid)));
+    }
+    if !s.device_id.is_empty() {
+        fields.push_str(&format!(",\"device_id\":\"{}\"", json_str(&s.device_id)));
+    }
+    fields.push('}');
+    format!("signed_body=SIGNATURE.{}", encode(&fields))
+}
+
+/// Escape a value for a JSON string.
+fn json_str(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A pause that is never exactly the same twice.
+///
+/// A script that waits exactly 40 milliseconds between every request has
+/// a fingerprint of its own. The app never pauses for the same length
+/// twice, so neither does the engine.
+fn jitter(base_ms: u64) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0x2545F4914F6CDD1D)
+        | 1;
+    // xorshift64 — a pause does not need a random number generator.
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    let spread = (base_ms / 2).max(1);
+    base_ms.saturating_sub(spread) + (seed % (spread * 2 + 1))
 }
 
 // -------------------------------------------------------------------- main
@@ -534,7 +663,7 @@ fn dispatch(req: &Request) -> Value {
                                 .push(format!("{target}: {e}")),
                         }
                         if req.delay_ms > 0 {
-                            std::thread::sleep(Duration::from_millis(req.delay_ms));
+                            std::thread::sleep(Duration::from_millis(jitter(req.delay_ms)));
                         }
                     });
                 }
@@ -584,7 +713,7 @@ fn dispatch(req: &Request) -> Value {
                                 .push(format!("{target}: {e}")),
                         }
                         if req.delay_ms > 0 {
-                            std::thread::sleep(Duration::from_millis(req.delay_ms));
+                            std::thread::sleep(Duration::from_millis(jitter(req.delay_ms)));
                         }
                     });
                 }
@@ -697,6 +826,8 @@ fn single_list(
         count,
         req.max_pages,
         req.delay_ms,
+        req.breather_every,
+        req.breather_ms,
         &sink,
         &errors,
         &seen,
@@ -798,6 +929,8 @@ fn many_lists(
                     count,
                     req.max_pages,
                     req.delay_ms,
+                    req.breather_every,
+                    req.breather_ms,
                     &sink,
                     &errors,
                     &seen,

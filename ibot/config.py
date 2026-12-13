@@ -60,8 +60,18 @@ DEFAULTS: dict[str, Any] = {
         "page_size": 200,
         # Drop the human pause while a read-only scan is running.
         "turbo": True,
-        # A pause between the pages of a scan, in milliseconds.
-        "request_delay_ms": 40,
+        # A pause between the pages of a scan, in milliseconds. The engine
+        # jitters it, so the pages never come at exactly the same rhythm.
+        "request_delay_ms": 120,
+        # How long a scan stays good for. A cleanup that walks the lists
+        # again straight after a scan doubles the traffic for nothing —
+        # and the traffic is what gets an account noticed.
+        "scan_reuse_minutes": 15,
+        # A longer pause every so many pages of a scan. Instagram hands
+        # this endpoint back twenty-five names at a time, so a big
+        # account is hundreds of pages.
+        "page_breather_every": 20,
+        "page_breather_ms": 3000,
     },
     # Where the follower and following lists are kept.
     "scan": {
@@ -78,9 +88,13 @@ DEFAULTS: dict[str, Any] = {
         # The pause between two follows, in seconds.
         "gap_min": 2,
         "gap_max": 5,
-        # How many follows happen at the same time. The Rust engine does
-        # them in parallel; this is how many.
-        "concurrency": 3,
+        # How many follows happen at the same time.
+        #
+        # One. The app never sends two follows in the same instant, and
+        # the daily cap is the real limit anyway — four at a time does
+        # not make the bot faster, it only makes the traffic burstier.
+        # Raise it if you know what your account can take.
+        "concurrency": 1,
         # How many in one run. 0 means no limit.
         "limit": 0,
     },
@@ -99,8 +113,10 @@ DEFAULTS: dict[str, Any] = {
         # The pause between two removals, in seconds.
         "gap_min": 2,
         "gap_max": 5,
-        # How many removals happen at the same time.
-        "concurrency": 4,
+        # How many removals happen at the same time. One, for the same
+        # reason as the follows: the caps pace the removals, and a burst
+        # of four is a burst.
+        "concurrency": 1,
         # Accounts that are never removed, separated by commas.
         "whitelist": "",
         # Skip the verified accounts / the private accounts.

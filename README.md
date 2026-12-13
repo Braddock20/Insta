@@ -201,6 +201,41 @@ account from looking automated. `follow.gap_min`, `follow.concurrency` and
 
 ---
 
+## How the bot stays unremarkable
+
+Instagram's private API does not only check *what* you ask for — it checks
+*how* you ask. The same account and the same cookie, seen from two
+different clients, is flagged in minutes. So the bot keeps one identity and
+one rhythm:
+
+- **One phone.** The fast engine does not invent a client of its own. It
+  borrows the live client's device headers (device id, android id, family
+  device id, timezone, capabilities, the nav chain, the app version), its
+  cookie jar and its `Authorization` header. A request that carries the
+  right sessionid but the wrong fingerprint is a request from a stranger.
+- **One way of speaking.** Actions go out the way the app sends them:
+  `friendships/create/{id}/` and `friendships/destroy/{id}/`, with the body
+  wrapped in `signed_body=SIGNATURE.…` and the device fields inside it.
+- **One rhythm.** No pause is ever exactly the same length twice — the
+  page delay and the gaps between the follows and the unfollows are all
+  jittered.
+- **No bursts.** The visible actions run one at a time. The app never
+  sends two follows in the same instant, and the daily cap is the real
+  limit anyway; four at a time only makes the traffic burstier.
+- **A scan that behaves like a scroll.** Instagram hands the follower list
+  back twenty-five names at a time, so an account with six thousand
+  followers is a few hundred pages. The engine pauses a little longer
+  every twenty pages, the way a person looks at the screen before
+  scrolling again — and a scan is reused for fifteen minutes, so a cleanup
+  walks the list once instead of twice.
+- **The library is the fallback, not a second identity.** When the engine
+  cannot be reached, the Python path does the same work with the same
+  session and the same headers.
+
+The most conservative setup there is: `speed.engine: python` in
+`config.yaml`. Every request then goes through the library itself — one
+client, one fingerprint, one voice. The scan takes longer.
+
 ## The suggestion list
 
 Instagram's own "Suggested for you" panel is `discover/chaining/` — the exact

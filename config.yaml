@@ -60,9 +60,24 @@ speed:
   # Drop the human pause while a read-only scan is running.
   turbo: true
 
-  # A pause between the pages of a scan, in milliseconds. Zero is the fast
-  # setting; a few hundred is the careful one.
-  request_delay_ms: 40
+  # A pause between the pages of a scan, in milliseconds. The engine
+  # jitters it, so the pages never come at exactly the same rhythm — a
+  # machine that always waits the same number of milliseconds has a
+  # fingerprint of its own.
+  request_delay_ms: 120
+
+  # How long a scan stays good for. The cleanup command walks the lists
+  # once and uses the result; it does not walk six thousand followers a
+  # second time to be sure.
+  scan_reuse_minutes: 15
+
+  # A longer pause every so many pages of a scan. Instagram hands this
+  # endpoint back twenty-five names at a time, so an account with six
+  # thousand followers is two hundred and fifty pages. Asking for them
+  # all in a row is a machine scrolling; a person scrolls, looks at the
+  # screen, and scrolls again.
+  page_breather_every: 20
+  page_breather_ms: 3000
 
 # Where the follower and following lists are kept.
 scan:
@@ -82,9 +97,12 @@ follow:
   gap_min: 2
   gap_max: 5
 
-  # How many follows happen at the same time. The Rust engine does them in
-  # parallel; this is how many. Three is fast and still calm.
-  concurrency: 3
+  # How many follows happen at the same time.
+  #
+  # One. The app never sends two follows in the same instant, and the
+  # daily cap is the real limit anyway — four at a time does not make the
+  # bot faster, it only makes the traffic burstier.
+  concurrency: 1
 
   # How many in one run. 0 means no limit.
   limit: 0
@@ -110,10 +128,10 @@ unfollow:
   gap_min: 2
   gap_max: 5
 
-  # How many removals happen at the same time. This is the number that
-  # decides how fast a cleanup is: four at a time is a fraction of the
-  # time of one at a time.
-  concurrency: 4
+  # How many removals happen at the same time. One, for the same reason
+  # as the follows: the caps pace the removals, and a burst of four is
+  # a burst.
+  concurrency: 1
 
   # Accounts that are never removed, separated by commas. /whitelist add
   # @name changes this at runtime.

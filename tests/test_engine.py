@@ -18,9 +18,9 @@ class _LiveClient:
 
     def __init__(self):
         self.cookie_dict = {
-            "sessionid": "57014374477:abc:27:def",
+            "sessionid": "12345678901:abc:27:def",
             "csrftoken": "token",
-            "ds_user_id": "57014374477",
+            "ds_user_id": "12345678901",
             "ig_did": "device",
             "mid": "middle",
         }
@@ -29,7 +29,7 @@ class _LiveClient:
         self.app_id = "567067343352427"
         self.uuid = "6171c525-8b7"
         self.android_device_id = "android-d591"
-        self.user_id = "57014374477"
+        self.user_id = "12345678901"
         self.ig_www_claim = "hmac.claim"
         self.private = type(
             "Private",
@@ -73,4 +73,4 @@ def test_the_engine_carries_the_device_identity_for_actions(cfg):
     session = _engine(cfg).session()
     assert session["uuid"] == "6171c525-8b7"
     assert session["device_id"] == "android-d591"
-    assert session["own_user_id"] == "57014374477"
+    assert session["own_user_id"] == "12345678901"

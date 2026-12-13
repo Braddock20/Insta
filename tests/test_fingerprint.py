@@ -20,8 +20,11 @@ from ibot.client.fake import FakeClient
 from ibot.protocol import ProtocolManager
 from ibot.session import SessionManager
 
-IG_DID = "64A38C1B-B58F-4761-9D15-EFDB2EA02F38"
-MID = "ax7mnQABAAFwKKtMgD_XnS-zVl0c"
+# Made up values. The repository is public, so the real device id, the
+# real machine id and the real account id stay out of it - they are not
+# secrets, but they do say which phone and which account this is.
+IG_DID = "11111111-2222-4333-8444-555555555555"
+MID = "AAAAAAAAAAAAAAAAAAAA"
 
 
 class _Live:
@@ -29,9 +32,9 @@ class _Live:
 
     def __init__(self):
         self.cookie_dict = {
-            "sessionid": "57014374477:abc:27:def",
+            "sessionid": "12345678901:abc:27:def",
             "csrftoken": "token",
-            "ds_user_id": "57014374477",
+            "ds_user_id": "12345678901",
             "ig_did": IG_DID,
             "mid": MID,
         }
@@ -40,7 +43,7 @@ class _Live:
         self.app_id = "567067343352427"
         self.uuid = "6171c525-8b7"
         self.android_device_id = "android-d591"
-        self.user_id = "57014374477"
+        self.user_id = "12345678901"
         self.private = type(
             "Private",
             (),
@@ -107,7 +110,7 @@ def test_the_reading_session_is_small(cfg):
 def test_the_reading_jar_is_two_cookies(cfg):
     """The browser cookies are refused by the API host. They stay out."""
     read_cookie = _engine(cfg).session()["read_cookie"]
-    assert read_cookie == "sessionid=57014374477:abc:27:def; csrftoken=token"
+    assert read_cookie == "sessionid=12345678901:abc:27:def; csrftoken=token"
     for name in ("ds_user_id", "datr", "rur"):
         assert name not in read_cookie, name
 
@@ -183,32 +186,32 @@ def test_the_cookie_can_be_pasted_whole(cfg, monkeypatch):
     """People paste the whole cookie line, and it has to work."""
     monkeypatch.setenv(
         "IGBOT_SESSIONID",
-        f"csrftoken=abc; ig_did={IG_DID}; mid={MID}; sessionid=57014374477:x:27:y",
+        f"csrftoken=abc; ig_did={IG_DID}; mid={MID}; sessionid=12345678901:x:27:y",
     )
     manager = SessionManager(cfg)
-    assert manager._sessionid() == "57014374477:x:27:y"
+    assert manager._sessionid() == "12345678901:x:27:y"
     assert manager._cookie_map()["ig_did"] == IG_DID
 
 
 def test_a_bare_sessionid_still_works(cfg, monkeypatch):
-    monkeypatch.setenv("IGBOT_SESSIONID", "57014374477:x:27:y")
-    assert SessionManager(cfg)._sessionid() == "57014374477:x:27:y"
+    monkeypatch.setenv("IGBOT_SESSIONID", "12345678901:x:27:y")
+    assert SessionManager(cfg)._sessionid() == "12345678901:x:27:y"
 
 
 def test_the_installer_saves_the_cookie_and_signs_in(cfg, monkeypatch):
     manager = SessionManager(cfg)
     monkeypatch.setattr(manager, "open", lambda: None)
     monkeypatch.setattr(manager, "verify", lambda: True)
-    result = manager.install_cookie("csrftoken=abc; sessionid=57014374477:x:27:y")
+    result = manager.install_cookie("csrftoken=abc; sessionid=12345678901:x:27:y")
     assert result["ok"] is True
     saved = json.loads(manager.settings_path.read_text(encoding="utf-8"))
-    assert "sessionid=57014374477:x:27:y" in saved["installed_cookie"]
-    assert manager._sessionid() == "57014374477:x:27:y"
+    assert "sessionid=12345678901:x:27:y" in saved["installed_cookie"]
+    assert manager._sessionid() == "12345678901:x:27:y"
 
 
 def test_the_real_csrf_token_goes_into_the_jar(cfg, monkeypatch):
     """The library makes up a csrf token; the cookie knows the real one."""
-    monkeypatch.setenv("IGBOT_SESSIONID", "csrftoken=REAL; sessionid=57014374477:x:27:y")
+    monkeypatch.setenv("IGBOT_SESSIONID", "csrftoken=REAL; sessionid=12345678901:x:27:y")
     manager = SessionManager(cfg)
 
     class _Jar:

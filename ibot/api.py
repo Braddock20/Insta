@@ -222,8 +222,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not alive:
             body["needs_new_cookie"] = True
             body["hint"] = (
-                "the Instagram session is gone — put a fresh sessionid in "
-                "IGBOT_SESSIONID and restart the service"
+                "the Instagram session is gone — put a fresh cookie in "
+                "IGBOT_SESSIONID (the whole cookie line is fine, and it "
+                "tells the bot which phone to wear) and restart the service"
             )
         return body
 

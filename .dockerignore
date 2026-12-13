@@ -13,3 +13,5 @@ logs
 *.db
 *.log
 README.md
+rust/igfast/target
+bin

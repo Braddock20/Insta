@@ -1,116 +1,70 @@
-"""The inbox loop."""
+"""The command loop: commands run, and they never run twice."""
 
 from __future__ import annotations
 
 from ibot.dm import DMBot, fingerprint_for
+from ibot.client.fake import FakeClient
+from ibot.config import load
+from ibot.guardrails import Guardrails
+from ibot.store import Store
 
 
-def _bot(client, cfg, store, guardrails, rulebook, router=None):
-    return DMBot(client, cfg, store, guardrails, rulebook, None, command_router=router)
+def _bot(tmp_path, client, cfg=None):
+    cfg = cfg or load(tmp_path)
+    cfg.set("behaviour.reply_delay_min", 0)
+    cfg.set("behaviour.reply_delay_max", 0)
+    store = Store(tmp_path / "state" / "igbot.db")
+    guardrails = Guardrails(store, cfg)
+    from ibot.commands import CommandRouter
+
+    router = CommandRouter(client, cfg, store=store, guardrails=guardrails)
+    bot = DMBot(client, cfg, store, guardrails, command_router=router)
+    return bot, store
 
 
-def test_new_message_is_answered(client, cfg, store, guardrails, rulebook):
-    bot = _bot(client, cfg, store, guardrails, rulebook)
+def test_the_note_to_self_thread_is_found(tmp_path):
+    client = FakeClient(own_user_id="1", own_username="me")
+    client.add_thread("t1", "me", ["/help"], self_thread=True)
+    bot, store = _bot(tmp_path, client)
+    thread = bot._self_thread()
+    assert thread is not None
+    assert thread.id == "t1"
+    store.close()
+
+
+def test_a_command_is_run_and_answered(tmp_path):
+    client = FakeClient(own_user_id="1", own_username="me")
+    client.add_thread("t1", "me", ["/whoami"], self_thread=True)
+    bot, store = _bot(tmp_path, client)
     result = bot.poll_once()
-    assert result.inbound == 1
-    assert result.replied == 1
-    assert client.sent == [("t1", "Hi there!")]
+    assert result.commands == 1
+    assert client.sent
+    assert "@me" in client.sent[-1][1]
+    store.close()
 
 
-def test_the_same_message_is_never_answered_twice(client, cfg, store, guardrails, rulebook):
-    bot = _bot(client, cfg, store, guardrails, rulebook)
+def test_the_same_command_never_runs_twice(tmp_path):
+    client = FakeClient(own_user_id="1", own_username="me")
+    client.add_thread("t1", "me", ["/whoami"], self_thread=True)
+    bot, store = _bot(tmp_path, client)
     bot.poll_once()
+    second = bot.poll_once()
+    assert second.commands == 0
+    store.close()
+
+
+def test_a_fingerprint_is_stable():
+    one = fingerprint_for("t1", "1", "m1", "/help")
+    two = fingerprint_for("t1", "1", "m1", "/help")
+    assert one == two
+    assert one != fingerprint_for("t1", "1", "m2", "/help")
+
+
+def test_messages_from_other_people_are_ignored(tmp_path):
+    client = FakeClient(own_user_id="1", own_username="me")
+    client.add_thread("t1", "alice", ["/whoami"])
+    bot, store = _bot(tmp_path, client)
     result = bot.poll_once()
-    assert result.inbound == 0
-    assert result.replied == 0
-    assert len(client.sent) == 1
-
-
-def test_a_new_message_in_the_same_chat_is_answered(client, cfg, store, guardrails, rulebook):
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    bot.poll_once()
-    client.add_message("t1", "hello again")
-    result = bot.poll_once()
-    assert result.replied == 1
-    assert len(client.sent) == 2
-
-
-def test_baseline_mode_answers_nothing(client, cfg, store, guardrails, rulebook):
-    cfg.set("behaviour.baseline_only", True)
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    result = bot.poll_once()
-    assert result.inbound == 1
-    assert result.replied == 0
+    assert result.commands == 0
     assert client.sent == []
-
-
-def test_the_default_reply_is_used_when_no_rule_matches(client, cfg, store, guardrails, rulebook):
-    cfg.set("reply.default_reply", "We got your message.")
-    client.add_message("t1", "something entirely different")
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    bot.poll_once()
-    assert ("t1", "We got your message.") in client.sent
-
-
-def test_priming_records_without_answering(client, cfg, store, guardrails, rulebook):
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    # Only the conversation that can be answered is primed; the request is
-    # left alone so it can still be answered once it is accepted.
-    assert bot.prime() == 1
-    result = bot.poll_once()
-    assert result.replied == 0
-    assert client.sent == []
-
-
-def test_a_blocked_reply_is_not_sent(client, cfg, store, guardrails, rulebook):
-    cfg.set("behaviour.cooldown_seconds", 900)
-    cfg.set("behaviour.hourly_cap", 1)
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    client.add_message("t1", "hello")
-    result = bot.poll_once()
-    # The first answer goes out, the second is inside the hourly cap.
-    assert result.replied == 1
-    assert result.blocked == 1
-
-
-def test_a_message_request_is_not_answered(client, cfg, store, guardrails, rulebook):
-    # Bob wrote first, so his message is a request. There is no composer
-    # until it is accepted, so the bot leaves it alone.
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    result = bot.poll_once()
-    assert result.inbound == 1
-    assert all(thread_id != "t2" for thread_id, _ in client.sent)
-
-
-def test_a_message_request_is_answered_when_requests_are_accepted(
-    client, cfg, store, guardrails, rulebook
-):
-    cfg.set("behaviour.accept_requests", True)
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    result = bot.poll_once()
-    assert result.inbound == 2
-    assert ("t2", "Here are our prices.") in client.sent
-
-
-def test_a_failed_send_does_not_burn_the_quota(client, cfg, store, guardrails, rulebook):
-    cfg.set("behaviour.hourly_cap", 1)
-    client.fail_next = RuntimeError("network down")
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    result = bot.poll_once()
-    assert result.failed == 1
-    assert result.replied == 0
-    assert guardrails.stats()["replies_today"] == 0
-
-
-def test_the_marker_is_added_to_answers(client, cfg, store, guardrails, rulebook):
-    cfg.set("reply.marker", "🤖")
-    bot = _bot(client, cfg, store, guardrails, rulebook)
-    bot.poll_once()
-    assert client.sent[0][1] == "🤖 Hi there!"
-
-
-def test_fingerprints_differ_per_message_but_are_stable():
-    a = fingerprint_for("t1", "u1", "m1", "hello")
-    b = fingerprint_for("t1", "u1", "m2", "hello")
-    assert a != b
-    assert a == fingerprint_for("t1", "u1", "m1", "hello")
+    store.close()

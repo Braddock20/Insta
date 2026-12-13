@@ -1,6 +1,6 @@
 """The command line.
 
-``igbot <command>``. Every command takes ``--root`` (the project folder) and
+``igbot <command>`. Every command takes ``--root`` (the project folder) and
 works the same whether it runs on your laptop or on a Render free instance.
 """
 
@@ -16,7 +16,8 @@ from pathlib import Path
 
 from . import __version__
 from . import log as log_module
-from .ai import AIReplyEngine
+from .auto import AutoFollower
+from .bulk import Scanner
 from .client.ig import ApiClient, InstagramError
 from .commands import CommandRouter
 from .config import load as load_config
@@ -24,11 +25,9 @@ from .dm import DMBot
 from .guardrails import Guardrails
 from .jobs import JobRunner
 from .keepalive import KeepAlive
-from .media import MediaBot
 from .realtime import RealtimeBridge
-from .requests import RequestDesk
 from .risk import RiskGuard
-from .rules import Rulebook
+from .scheduler import Scheduler
 from .session import LoginError, SessionManager
 from .store import Store
 
@@ -51,9 +50,7 @@ def _prepare(args) -> tuple:
     )
     store = Store(cfg.resolve("state.database"))
     guardrails = Guardrails(store, cfg)
-    rulebook = Rulebook.from_config(cfg)
-    ai = AIReplyEngine(cfg) if bool(cfg.get("reply.ai.enabled", False)) else None
-    return cfg, store, guardrails, rulebook, ai
+    return cfg, store, guardrails
 
 
 def _client(cfg, risk=None) -> tuple:
@@ -91,8 +88,7 @@ def _wait_for_session(session, gap: float, stopping: dict):
 
     Instagram revoking the cookie must not take the service down: the
     bot waits for a fresh one instead, and the health endpoint keeps
-    answering meanwhile. Returns the client, or None when the bot was
-    told to stop while waiting.
+    answering meanwhile.
     """
     while not stopping["flag"]:
         try:
@@ -168,8 +164,8 @@ def cmd_login(args) -> int:
 
 
 def cmd_doctor(args) -> int:
-    cfg, store, guardrails, rulebook, ai = _prepare(args)
-    ok = True
+    """Check the session, the API and the graph."""
+    cfg, store, guardrails = _prepare(args)
 
     session = SessionManager(cfg)
     print("== session ==")
@@ -178,210 +174,92 @@ def cmd_doctor(args) -> int:
     except LoginError as exc:
         print(f"❌ {exc}")
         return 1
-    st = session.status()
-    print(f"   method      : {st.mode}")
-    print(f"   account     : @{st.username} (id {st.user_id})")
-    print(f"   device id   : {st.device_id or 'new'}")
+    me = api.whoami()
+    print(f"✅ @{me.username} ({me.full_name})")
+    print(f"   followers: {me.follower_count} · following: {me.following_count}")
 
-    print("== api ==")
-    start = time.time()
-    try:
-        me = api.whoami()
-        print(f"   ✅ profile in {int((time.time() - start) * 1000)} ms")
-        print(f"   followers   : {me.follower_count}")
-    except InstagramError as exc:
-        ok = False
-        print(f"   ❌ {exc}")
+    print("\n== engine ==")
+    engine = Scanner(api, store, cfg).engine
+    print(f"   engine: {engine.engine()}")
+    print(f"   binary: {engine.binary() or 'not built — Python is doing the work'}")
 
-    print("== inbox ==")
-    try:
-        threads = api.threads(amount=5)
-        print(f"   ✅ {len(threads)} conversations")
-        for t in threads[:5]:
-            last = t.messages[0].text if t.messages else ""
-            print(f"      {t.peer}: {_short(last, 50)}")
-    except InstagramError as exc:
-        ok = False
-        print(f"   ❌ {exc}")
+    print("\n== the graph ==")
+    counts = store.connection_counts()
+    print(f"   followers: {counts.get('followers', 0)}")
+    print(f"   following: {counts.get('following', 0)}")
+    print(f"   non-followers: {len(store.connections('nonfollowers'))}")
 
-    print("== notes ==")
-    try:
-        notes = api.notes()
-        print(f"   ✅ {len(notes)} notes")
-    except InstagramError as exc:
-        print(f"   ⚠️  {exc}")
-
-    print("== memory ==")
-    try:
-        import resource
-
-        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-        print(f"   RAM in use  : {usage:.0f} MB")
-    except Exception:  # noqa: BLE001
-        pass
-
-    api.close()
-    print("\n" + ("✅ everything checks out" if ok else "⚠️  some checks failed"))
-    return 0 if ok else 1
-
-
-def cmd_inbox(args) -> int:
-    cfg, store, *_ = _prepare(args)
-    session, api = _client(cfg)
-    threads = api.threads(amount=args.limit)
-    if not threads:
-        print("the inbox is empty")
-        return 0
-    for t in threads:
-        last = t.messages[0] if t.messages else None
-        who = t.peer
-        flag = "📥" if t.unread else "  "
-        print(f"{flag} {who}: {_short(last.text if last else '', 80)}")
-    api.close()
-    return 0
-
-
-def cmd_baseline(args) -> int:
-    cfg, store, guardrails, rulebook, ai = _prepare(args)
-    cfg.set("behaviour.baseline_only", True)
-    session, api = _client(cfg)
-    bot = DMBot(api, cfg, store, guardrails, rulebook, ai)
-    result = bot.poll_once()
-    print(result.summary())
-    api.close()
-    return 0
-
-
-def cmd_send(args) -> int:
-    cfg, store, *_ = _prepare(args)
-    session, api = _client(cfg)
-    sent = api.send_to_user(args.username, " ".join(args.message))
-    print("✅ sent" if sent.ok else f"❌ {sent.detail}")
-    api.close()
-    return 0 if sent.ok else 1
-
-
-def cmd_stories(args) -> int:
-    cfg, store, *_ = _prepare(args)
-    session, api = _client(cfg)
-    if args.username:
-        names = [args.username.lstrip("@")]
-    else:
-        me = api.whoami()
-        names = [p.username for p in api.following(me.username, amount=25)]
-    for name in names:
-        try:
-            stories = api.stories(name)
-        except InstagramError:
-            continue
-        if stories:
-            print(f"@{name}: {len(stories)} story")
-    api.close()
-    return 0
-
-
-def cmd_storyview(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
-    session, api = _client(cfg)
-    name = args.username.lstrip("@") if args.username else api.whoami().username
-    stories = api.stories(name)
-    if not stories:
-        print(f"@{name} has no stories")
-        api.close()
-        return 1
-    ok = api.view_stories([s.pk for s in stories])
-    print(f"✅ viewed {len(stories)} stories from @{name}" if ok else "❌ could not mark them seen")
-    api.close()
-    return 0 if ok else 1
-
-
-def cmd_storylike(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
-    session, api = _client(cfg)
-    name = args.username.lstrip("@") if args.username else api.whoami().username
-    stories = api.stories(name)
-    if not stories:
-        print(f"@{name} has no stories")
-        api.close()
-        return 1
-    ok = api.like_story(stories[0].pk)
-    print(f"✅ liked @{name}'s story" if ok else "❌ the like was refused")
-    api.close()
-    return 0 if ok else 1
-
-
-def cmd_notes(args) -> int:
-    cfg, store, *_ = _prepare(args)
-    session, api = _client(cfg)
-    notes = api.notes()
-    if not notes:
-        print("no notes right now")
-    for n in notes[: args.limit]:
-        if n.text:
-            print(f"@{n.username}: {_short(n.text, 100)}")
-    api.close()
-    return 0
-
-
-def cmd_profile(args) -> int:
-    cfg, store, *_ = _prepare(args)
-    session, api = _client(cfg)
-    p = api.profile(args.username.lstrip("@"))
-    print(f"@{p.username} ({p.full_name})")
-    print(f"{p.follower_count} followers · {p.following_count} following · {p.media_count} posts")
-    if p.biography:
-        print(p.biography)
     api.close()
     return 0
 
 
 def cmd_follow(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
+    cfg, store, guardrails = _prepare(args)
     session, api = _client(cfg)
-    name = args.username.lstrip("@")
-    ok = api.follow(name)
-    if ok:
-        guardrails.record_action("follow", target=name)
-    print(f"✅ following @{name}" if ok else f"❌ could not follow @{name}")
+    ok = api.follow(args.username)
+    print(f"✅ following @{args.username}" if ok else f"❌ could not follow @{args.username}")
     api.close()
     return 0 if ok else 1
 
 
 def cmd_unfollow(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
+    cfg, store, guardrails = _prepare(args)
     session, api = _client(cfg)
-    name = args.username.lstrip("@")
-    ok = api.unfollow(name)
-    print(f"✅ unfollowed @{name}" if ok else f"❌ could not unfollow @{name}")
+    ok = api.unfollow(args.username)
+    print(f"✅ unfollowed @{args.username}" if ok else f"❌ could not unfollow @{args.username}")
     api.close()
     return 0 if ok else 1
 
 
-def cmd_like(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
+def cmd_scan(args) -> int:
+    """Read the whole follower and following graph."""
+    cfg, store, guardrails = _prepare(args)
     session, api = _client(cfg)
-    m = api.media(args.url)
-    ok = api.like_media(m.pk)
-    if ok:
-        guardrails.record_action("like", target=m.username)
-    print(f"✅ liked @{m.username}'s post" if ok else "❌ the like was refused")
+    scanner = Scanner(api, store, cfg)
+    summary = scanner.scan(kinds=("followers", "following"))
+    for kind, result in summary.get("lists", {}).items():
+        mark = "✅" if result.get("ok") else "❌"
+        print(f"{mark} {kind}: {result.get('count')} in {result.get('elapsed_ms')} ms")
+        if result.get("error"):
+            print(f"   {result.get('error')}")
+    print(
+        f"non-followers: {summary.get('nonfollowers', 0)} · "
+        f"mutuals: {summary.get('mutuals', 0)} · fans: {summary.get('fans', 0)}"
+    )
+    print(f"engine: {summary.get('engine')} · {summary.get('elapsed_ms')} ms")
     api.close()
-    return 0 if ok else 1
+    return 0
 
 
-def cmd_autopilot(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
+def cmd_suggest(args) -> int:
+    """Show the accounts Instagram suggests."""
+    cfg, store, guardrails = _prepare(args)
     session, api = _client(cfg)
-    media = MediaBot(api, cfg, store, guardrails)
-    summary = media.run_once()
-    for key, value in summary.items():
-        print(f"{key}: {value}")
+    people = api.suggestions(amount=args.limit, force=True)
+    if not people:
+        print("Instagram did not hand over a suggestion list.")
+    else:
+        for person in people:
+            print(f"@{person.username} · {person.full_name}")
+        print(f"\n{len(people)} account(s).")
+    api.close()
+    return 0
+
+
+def cmd_steal(args) -> int:
+    """Follow another account's followers."""
+    cfg, store, guardrails = _prepare(args)
+    session, api = _client(cfg)
+    people = api.connections("followers", args.username, args.limit)
+    print(f"{len(people)} follower(s) of @{args.username}")
+    for person in people[:20]:
+        print(f"@{person.username} · {person.full_name}")
     api.close()
     return 0
 
 
 def cmd_watch(args) -> int:
-    cfg, store, guardrails, rulebook, ai = _prepare(args)
+    cfg, store, guardrails = _prepare(args)
     risk = RiskGuard(cfg, store)
     session = SessionManager(cfg)
     # The guard is attached before the first client is built, so a rebuilt
@@ -405,9 +283,13 @@ def cmd_watch(args) -> int:
 
     port = _api_port(cfg)
     api_enabled = bool(cfg.get("api.enabled", False))
+    # The task queue. The HTTP API hands a task to it, and the watch loop
+    # picks it up on the next pass.
+    scheduler = Scheduler(store, cfg)
     ctx = APIContext(
         cfg=cfg,
         store=store,
+        scheduler=scheduler,
         guardrails=guardrails,
         token=token_from_env() if api_enabled else "",
         started_at=time.time(),
@@ -438,9 +320,6 @@ def cmd_watch(args) -> int:
     # it waits for a fresh one and says so on the health endpoint. A
     # container that exits is an outage; a container that waits is a
     # sentence in a log.
-    #
-    # The gap is deliberately long. Every attempt is a login call, and
-    # Instagram counts those against the account.
     dead_gap = float(cfg.get("session.dead_retry_gap_seconds", 900) or 900)
     api = _wait_for_session(session, dead_gap, stopping)
     if api is None:
@@ -460,27 +339,17 @@ def cmd_watch(args) -> int:
         # bot asleep now that it works again.
         risk.clear_session_safe_mode()
 
-    media = MediaBot(api, cfg, store, guardrails, risk=risk, session_state=lambda: session.alive)
-
     # The push channel. When Instagram delivers a message over the socket
     # the bot answers it straight away instead of waiting for the poll.
-    # It is built *before* the router so the router can report on it, and it
-    # is started *after* the bot exists so the callback always has a target.
-    # (The router used to be given no bridge at all, so /realtime answered
-    # "the push channel is not attached" on a perfectly healthy channel.)
     bridge = None
     if bool(cfg.get("realtime.enabled", True)):
         bridge = RealtimeBridge(api.cl, cfg, on_message=lambda push: bot.handle_realtime(push))
 
     # The background job runner. Long commands — a scan, a cleanup — run
-    # here instead of inside the poll, so the inbox keeps working while
+    # here instead of inside the poll, so the bot keeps answering while
     # they do and their progress comes back live.
     jobs = JobRunner(cfg, store)
     jobs.start()
-
-    # The request desk: it accepts message requests (the box where
-    # collaboration invites arrive) on its own clock.
-    desk = RequestDesk(api, cfg, store, risk=risk, session_state=lambda: session.alive)
 
     router = CommandRouter(
         api,
@@ -488,18 +357,17 @@ def cmd_watch(args) -> int:
         store=store,
         guardrails=guardrails,
         session=session,
-        media=media,
         risk=risk,
-        protocol=session.protocol,
-        realtime=bridge,
         jobs=jobs,
-        desk=desk,
     )
-    bot = DMBot(api, cfg, store, guardrails, rulebook, ai, command_router=router, risk=risk)
+    bot = DMBot(api, cfg, store, guardrails, command_router=router, risk=risk)
 
-    # The jobs and the desk answer into the conversation they were
-    # started from. The client is read through the bot, so a rebuilt
-    # session is picked up without restarting anything.
+    # The automatic follow from the suggestion list.
+    auto = AutoFollower(api, cfg, store, router=router, risk=risk)
+
+    # The jobs answer into the conversation they were started from. The
+    # client is read through the bot, so a rebuilt session is picked up
+    # without restarting anything.
     def _notify(thread_id: str, text: str) -> None:
         if not thread_id or not text:
             return
@@ -509,19 +377,17 @@ def cmd_watch(args) -> int:
             log.warning("could not post a message: %s", exc)
 
     jobs.notifier = _notify
-    desk.notify = _notify
-    desk.start()
+    auto.notify = lambda text: _notify(self_thread_id(bot), text)
 
     if args.prime:
         bot.prime()
-        print("✅ the inbox was recorded as seen; nothing will be answered")
+        print("✅ the conversation was recorded as seen; nothing will be run")
 
     if bridge is not None:
         bridge.start()
         print("📡 the push channel is connecting — answers will come in seconds")
 
-    poll = int(cfg.get("behaviour.poll_seconds", 45) or 45)
-    auto_every = int(cfg.get("behaviour.automations_every_seconds", 900) or 900)
+    poll = int(cfg.get("behaviour.poll_seconds", 5) or 5)
 
     def _rewire() -> None:
         """Point every part of the bot at the client that is alive now."""
@@ -530,15 +396,40 @@ def cmd_watch(args) -> int:
         api.risk = risk
         bot.client = api
         router.client = api
-        media.client = api
-        # The desk holds a client of its own, so it needs the new one as
-        # well — otherwise it keeps asking the dead session for the
-        # requests inbox.
-        desk.client = api
+        auto.client = api
         risk.clear_session_safe_mode()
 
+    # The tasks the HTTP API can queue. They run on the watch loop, so
+    # the session is only ever used by one thread.
+    def _task_follow(task) -> tuple[bool, str]:
+        username = str(task.payload.get("username") or "").lstrip("@")
+        if not username:
+            return (False, "no username")
+        ok = router.client.follow(username)
+        if ok:
+            router._record("follow", username, detail="api")
+        return (ok, f"followed @{username}" if ok else f"could not follow @{username}")
+
+    def _task_unfollow(task) -> tuple[bool, str]:
+        username = str(task.payload.get("username") or "").lstrip("@")
+        if not username:
+            return (False, "no username")
+        ok = router.client.unfollow(username)
+        if ok:
+            router._record("unfollow", username, detail="api")
+        return (ok, f"unfollowed @{username}" if ok else f"could not unfollow @{username}")
+
+    def _task_suggestions(task) -> tuple[bool, str]:
+        answer = auto.run_once(notify=False)
+        return (True, str(answer))
+
+    handlers = {
+        "auto:follow": _task_follow,
+        "auto:unfollow": _task_unfollow,
+        "auto:suggestions": _task_suggestions,
+    }
+
     print(f"🤖 watching as @{session.status().username} (every {poll}s, Ctrl-C to stop)")
-    last_auto = 0.0
     while not stopping["flag"]:
         try:
             if session.alive:
@@ -546,7 +437,7 @@ def cmd_watch(args) -> int:
                 if result.inbound or result.replied or result.commands:
                     print(f"[{time.strftime('%H:%M:%S')}] {result.summary()}")
                 if result.needs_reauth:
-                    session.mark_dead("the inbox said the session expired")
+                    session.mark_dead("the conversation said the session expired")
         except InstagramError as exc:
             log.error("poll failed: %s", exc)
             if getattr(exc, "needs_reauth", False):
@@ -568,12 +459,20 @@ def cmd_watch(args) -> int:
                 time.sleep(dead_gap)
                 continue
 
-        if time.time() - last_auto > auto_every:
-            last_auto = time.time()
-            try:
-                media.run_once()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("the automatic actions failed: %s", exc)
+        # The tasks the HTTP API queued.
+        try:
+            scheduler.run_due(handlers)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("the task queue failed: %s", exc)
+
+        # The automatic follow from the suggestion list.
+        try:
+            if auto.due():
+                answer = auto.run_once()
+                if answer:
+                    print(f"🤖 automatic follow: {answer}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("the automatic follow failed: %s", exc)
 
         if args.once:
             break
@@ -583,7 +482,6 @@ def cmd_watch(args) -> int:
         if bot.wake.wait(timeout=poll):
             bot.wake.clear()
 
-    desk.stop()
     jobs.stop()
     if keepalive:
         keepalive.stop()
@@ -599,10 +497,18 @@ def cmd_watch(args) -> int:
     return 0
 
 
+def self_thread_id(bot) -> str:
+    """The id of the note-to-self conversation, if it is known."""
+    try:
+        return bot._remembered_thread_id()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def cmd_serve(args) -> int:
     from .api import APIContext, serve, token_from_env
 
-    cfg, store, guardrails, *_ = _prepare(args)
+    cfg, store, guardrails = _prepare(args)
     session = SessionManager(cfg)
     port = _api_port(cfg, override=args.port)
     token = token_from_env()
@@ -633,7 +539,6 @@ def cmd_selftest(args) -> int:
     """Send a message to yourself so you can see the whole path work."""
     cfg, store, *_ = _prepare(args)
     session, api = _client(cfg)
-    me = api.whoami()
     threads = api.threads(amount=30)
     target = None
     for t in threads:
@@ -655,10 +560,15 @@ def cmd_selftest(args) -> int:
 
 
 def cmd_stats(args) -> int:
-    cfg, store, guardrails, *_ = _prepare(args)
+    cfg, store, guardrails = _prepare(args)
     stats = guardrails.stats()
     for key, value in stats.items():
         print(f"{key}: {value}")
+    counts = store.connection_counts()
+    print(
+        f"graph: {counts.get('followers', 0)} followers · "
+        f"{counts.get('following', 0)} following"
+    )
     print("\nrecent actions:")
     for row in store.recent_actions(limit=10):
         print(f"  {row['kind']} {row['target'] or ''} {row['detail'] or ''}".rstrip())
@@ -732,11 +642,27 @@ def cmd_risk(args) -> int:
     return 0
 
 
+def cmd_engine(args) -> int:
+    """Show which engine is working and how fast it is."""
+    cfg, store, *_ = _prepare(args)
+    from .bulk import BulkEngine
+
+    engine = BulkEngine(cfg)
+    print(f"engine: {engine.engine()}")
+    print(f"binary: {engine.binary() or 'not built — Python is doing the work'}")
+    probe = engine.probe()
+    if probe.get("ok"):
+        print(f"ops: {', '.join(probe.get('ops') or [])}")
+    else:
+        print(f"probe: {probe.get('error')}")
+    return 0
+
+
 # -------------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="igbot",
-        description="InstaBaileys — an Instagram bot that speaks the API, not the browser.",
+        description="InstaBaileys — an Instagram bot that follows and unfollows, and nothing else.",
     )
     p.add_argument("--root", default=os.environ.get("IGBOT_ROOT", "."), help="project folder")
     p.add_argument("--version", action="version", version=f"InstaBaileys {__version__}")
@@ -749,40 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--password", help="your Instagram password")
     login.set_defaults(func=cmd_login)
 
-    doctor = sub.add_parser("doctor", help="check the session, the API and the inbox")
+    doctor = sub.add_parser("doctor", help="check the session, the engine and the graph")
     doctor.set_defaults(func=cmd_doctor)
-
-    inbox = sub.add_parser("inbox", help="print the inbox")
-    inbox.add_argument("--limit", type=int, default=25)
-    inbox.set_defaults(func=cmd_inbox)
-
-    baseline = sub.add_parser("baseline", help="read the inbox without answering")
-    baseline.set_defaults(func=cmd_baseline)
-
-    send = sub.add_parser("send", help="send someone a message")
-    send.add_argument("username")
-    send.add_argument("message", nargs="+")
-    send.set_defaults(func=cmd_send)
-
-    stories = sub.add_parser("stories", help="who has stories")
-    stories.add_argument("username", nargs="?")
-    stories.set_defaults(func=cmd_stories)
-
-    storyview = sub.add_parser("storyview", help="view a story (marks it seen)")
-    storyview.add_argument("username", nargs="?")
-    storyview.set_defaults(func=cmd_storyview)
-
-    storylike = sub.add_parser("storylike", help="like a story")
-    storylike.add_argument("username", nargs="?")
-    storylike.set_defaults(func=cmd_storylike)
-
-    notes = sub.add_parser("notes", help="the notes in your inbox")
-    notes.add_argument("--limit", type=int, default=20)
-    notes.set_defaults(func=cmd_notes)
-
-    profile = sub.add_parser("profile", help="read a profile")
-    profile.add_argument("username")
-    profile.set_defaults(func=cmd_profile)
 
     follow = sub.add_parser("follow", help="follow an account")
     follow.add_argument("username")
@@ -792,18 +686,23 @@ def build_parser() -> argparse.ArgumentParser:
     unfollow.add_argument("username")
     unfollow.set_defaults(func=cmd_unfollow)
 
-    like = sub.add_parser("like", help="like a post")
-    like.add_argument("url")
-    like.set_defaults(func=cmd_like)
+    scan = sub.add_parser("scan", help="read every follower and following")
+    scan.set_defaults(func=cmd_scan)
 
-    autopilot = sub.add_parser("autopilot", help="run the automatic actions once")
-    autopilot.set_defaults(func=cmd_autopilot)
+    suggest = sub.add_parser("suggest", help="the accounts Instagram suggests")
+    suggest.add_argument("--limit", type=int, default=50)
+    suggest.set_defaults(func=cmd_suggest)
+
+    steal = sub.add_parser("steal", help="show another account's followers")
+    steal.add_argument("username")
+    steal.add_argument("--limit", type=int, default=50)
+    steal.set_defaults(func=cmd_steal)
 
     watch = sub.add_parser("watch", help="the 24/7 loop")
     watch.add_argument("--once", action="store_true", help="one pass and exit")
-    watch.add_argument("--prime", action="store_true", help="record the inbox as seen and exit")
+    watch.add_argument("--prime", action="store_true", help="record the conversation as seen and exit")
     watch.add_argument("--poll", type=int, help="seconds between polls")
-    watch.add_argument("--baseline", action="store_true", help="read but never answer")
+    watch.add_argument("--baseline", action="store_true", help="read but never run")
     watch.set_defaults(func=cmd_watch)
 
     serve = sub.add_parser("serve", help="run the control API")
@@ -827,6 +726,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     risk = sub.add_parser("risk", help="the risk dashboard")
     risk.set_defaults(func=cmd_risk)
+
+    engine = sub.add_parser("engine", help="which engine is working and how fast")
+    engine.set_defaults(func=cmd_engine)
 
     return p
 

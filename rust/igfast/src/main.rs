@@ -439,11 +439,9 @@ fn do_unfollow(engine: &Engine, target: &str) -> Result<(), String> {
     engine.post_form(&url, &body).map(|_| ())
 }
 
-fn do_like(engine: &Engine, media_id: &str, own_user_id: &str, container: &str) -> Result<(), String> {
-    let url = format!("{API}/media/{media_id}_{own_user_id}/like/");
-    let body = format!(
-        "media_id={media_id}&container_module={container}&radio_type=wifi-none"
-    );
+fn do_follow(engine: &Engine, target: &str) -> Result<(), String> {
+    let url = format!("{API}/friendships/{target}/follow/");
+    let body = format!("user_id={target}&radio_type=wifi-none");
     engine.post_form(&url, &body).map(|_| ())
 }
 
@@ -477,7 +475,7 @@ fn dispatch(req: &Request) -> Value {
             "engine": "rust",
             "version": env!("CARGO_PKG_VERSION"),
             "ops": ["ping", "capabilities", "list_followers", "list_following", "list_many",
-                    "diff", "unfollow", "like", "user_info"],
+                    "diff", "unfollow", "follow", "suggestions", "user_info"],
             "api": API,
         }),
 
@@ -553,39 +551,37 @@ fn dispatch(req: &Request) -> Value {
             })
         }
 
-        "like" => {
+        "follow" => {
             let engine = match Engine::new(&req.session, timeout) {
                 Ok(e) => e,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
-            let container = if req.container_module.is_empty() {
-                "feed_timeline".to_string()
-            } else {
-                req.container_module.clone()
-            };
-            let media_ids = req.media_ids.clone();
-            let own = req.user_id.clone();
+            let targets: Vec<String> = req
+                .targets
+                .iter()
+                .filter(|t| !t.trim().is_empty())
+                .cloned()
+                .collect();
+            let done = Vec::new();
             let failed = Vec::new();
-            let workers = concurrency.min(media_ids.len().max(1));
+            let workers = concurrency.min(targets.len().max(1));
             let queue = AtomicUsize::new(0);
-            let done_ref = Mutex::new(0usize);
+            let done_ref = Mutex::new(done);
             let failed_ref = Mutex::new(failed);
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| loop {
                         let index = queue.fetch_add(1, Ordering::Relaxed);
-                        if index >= media_ids.len() {
+                        if index >= targets.len() {
                             break;
                         }
-                        let media_id = &media_ids[index];
-                        match do_like(&engine, media_id, &own, &container) {
-                            Ok(()) => {
-                                *done_ref.lock().unwrap() += 1;
-                            }
+                        let target = &targets[index];
+                        match do_follow(&engine, target) {
+                            Ok(()) => done_ref.lock().unwrap().push(target.clone()),
                             Err(e) => failed_ref
                                 .lock()
                                 .unwrap()
-                                .push(format!("{media_id}: {e}")),
+                                .push(format!("{target}: {e}")),
                         }
                         if req.delay_ms > 0 {
                             std::thread::sleep(Duration::from_millis(req.delay_ms));
@@ -593,16 +589,53 @@ fn dispatch(req: &Request) -> Value {
                     });
                 }
             });
-            let done = *done_ref.lock().unwrap();
+            let done = done_ref.lock().unwrap().clone();
             let failed = failed_ref.lock().unwrap().clone();
             json!({
                 "ok": failed.is_empty(),
                 "engine": "rust",
-                "requested": media_ids.len(),
-                "done": done,
+                "requested": targets.len(),
+                "done": done.len(),
                 "failed": failed,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
             })
+        }
+
+        "suggestions" => {
+            let engine = match Engine::new(&req.session, timeout) {
+                Ok(e) => e,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let target = req.user_id.trim();
+            if target.is_empty() {
+                return json!({"ok": false, "error": "user_id is required"});
+            }
+            // The exact surface the phone app renders as "Suggested for you".
+            let url = format!(
+                "{API}/discover/chaining/?module=profile&target_id={}&profile_chaining_check=false&eligible_for_threads_cta=false",
+                encode(target)
+            );
+            match engine.get_json(&url) {
+                Ok(v) => {
+                    let mut users: Vec<User> = Vec::new();
+                    if let Some(rows) = v.get("users").and_then(|u| u.as_array()) {
+                        for row in rows {
+                            if let Some(u) = parse_user(row) {
+                                users.push(u);
+                            }
+                        }
+                    }
+                    write_users(&req.out, &users);
+                    json!({
+                        "ok": true,
+                        "engine": "rust",
+                        "count": users.len(),
+                        "out": req.out,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
         }
 
         "user_info" => {
@@ -610,9 +643,12 @@ fn dispatch(req: &Request) -> Value {
                 Ok(e) => e,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
-            let url = format!("{API}/users/{}/info/", encode(&req.user_id));
+            // `friendships/show/` is the endpoint that answers `"do we follow
+            // each other"` for one account. (`users/{id}/info/` refuses the
+            // unsigned requests this engine makes.)
+            let url = format!("{API}/friendships/show/{}/", encode(&req.user_id));
             match engine.get_json(&url) {
-                Ok(v) => json!({"ok": true, "engine": "rust", "user": v.get("user").cloned().unwrap_or(Value::Null)}),
+                Ok(v) => json!({"ok": true, "engine": "rust", "user": v}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }

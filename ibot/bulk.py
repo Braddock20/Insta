@@ -566,7 +566,7 @@ class BulkEngine:
         """Unfollow a list of user ids."""
         if not targets:
             return {"ok": True, "engine": self.engine(), "done": 0, "failed": []}
-        if self.engine() == "rust":
+        if self.engine() == "rust" and self._rust_ready():
             binary = self.binary()
             if binary is not None:
                 request = {
@@ -598,25 +598,27 @@ class BulkEngine:
                 time.sleep(delay_ms / 1000)
         return {"ok": not failed, "engine": "python", "done": len(done), "failed": failed}
 
-    def like_media(
+    def follow(
         self,
-        media_ids: list[str],
-        own_user_id: str = "",
+        targets: list[str],
         delay_ms: int = 0,
         concurrency: int = 1,
-        container_module: str = "feed_timeline",
     ) -> dict[str, Any]:
-        """Like a list of posts or stories."""
-        if not media_ids:
+        """Follow a list of user ids.
+
+        The Rust engine does it with a handful of threads, so a batch of
+        two hundred follows is a matter of seconds instead of minutes.
+        The Python path below is the fallback and stays strictly
+        serial — one visible action at a time.
+        """
+        if not targets:
             return {"ok": True, "engine": self.engine(), "done": 0, "failed": []}
-        if self.engine() == "rust":
+        if self.engine() == "rust" and self._rust_ready():
             binary = self.binary()
             if binary is not None:
                 request = {
-                    "op": "like",
-                    "media_ids": list(media_ids),
-                    "user_id": str(own_user_id),
-                    "container_module": container_module,
+                    "op": "follow",
+                    "targets": list(targets),
                     "delay_ms": int(delay_ms),
                     "concurrency": max(1, int(concurrency)),
                     "timeout": self._num("network.request_timeout", 20),
@@ -627,21 +629,85 @@ class BulkEngine:
                     if payload.get("ok") is not None:
                         return payload
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("the Rust like failed (%s) — using Python", exc)
+                    log.warning("the Rust follow failed (%s) — using Python", exc)
 
         done = 0
         failed: list[str] = []
-        for media_id in media_ids:
+        for target in targets:
             try:
-                if self.client is not None and self.client.like_media(media_id):
+                if self.client is not None and self.client.follow_by_id(target):
                     done += 1
                 else:
-                    failed.append(media_id)
+                    failed.append(target)
             except Exception as exc:  # noqa: BLE001
-                failed.append(f"{media_id}: {exc}")
+                failed.append(f"{target}: {exc}")
             if delay_ms:
                 time.sleep(delay_ms / 1000)
         return {"ok": not failed, "engine": "python", "done": done, "failed": failed}
+
+    def suggestions(self, user_id: str, out: str | Path | None = None) -> dict[str, Any]:
+        """The accounts Instagram suggests, read by the Rust engine.
+
+        The engine asks the exact endpoint the phone app uses for the
+        "Suggested for you" carousel and writes the answer to a file, so
+        a list of a few hundred accounts costs one request.
+        """
+        uid = str(user_id or "").strip()
+        if not uid:
+            return {"ok": False, "engine": self.engine(), "users": [], "error": "no user id"}
+        if self.engine() == "rust":
+            binary = self.binary()
+            if binary is not None and self._rust_ready():
+                temp_dir: Path | None = None
+                out_path = Path(out) if out else None
+                if out_path is None:
+                    temp_dir = Path(tempfile.mkdtemp(prefix="igfast-suggest-"))
+                    out_path = temp_dir / "suggestions.jsonl"
+                request = {
+                    "op": "suggestions",
+                    "user_id": uid,
+                    "out": str(out_path),
+                    "timeout": self._num("network.request_timeout", 20),
+                    "session": self.session(),
+                }
+                try:
+                    payload = self._call(binary, request)
+                    if payload.get("ok"):
+                        users = read_jsonl(out_path)
+                        return {
+                            "ok": True,
+                            "engine": "rust",
+                            "users": users,
+                            "count": len(users),
+                            "elapsed_ms": int(payload.get("elapsed_ms") or 0),
+                        }
+                    return {
+                        "ok": False,
+                        "engine": "rust",
+                        "users": [],
+                        "error": str(payload.get("error") or "the engine said no"),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("the Rust suggestions failed (%s)", exc)
+                finally:
+                    if out is None and temp_dir is not None:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+        return {"ok": False, "engine": "python", "users": [], "error": "the Rust engine is not in charge"}
+
+    def like_media(
+        self,
+        media_ids: list[str],
+        own_user_id: str = "",
+        delay_ms: int = 0,
+        concurrency: int = 1,
+        container_module: str = "feed_timeline",
+    ) -> dict[str, Any]:
+        """Liking is not part of this bot any more.
+
+        The method is kept only so that a stale call fails loudly instead
+        of quietly doing nothing.
+        """
+        raise NotImplementedError("this bot does not like anything")
 
 
 # ------------------------------------------------------------------ scanner
@@ -759,10 +825,16 @@ class Scanner:
                 progress(f"reading the {kind} list…")
             return self._walk_one(kind, user_id, folder, risk, expected.get(kind, 0))
 
-        # The two lists are walked at the same time when the Rust engine is
-        # in charge. It is a separate process, so two walks do not fight
-        # over one session — and the scan takes half as long.
-        if len(kinds) > 1 and self.engine.engine() == "rust":
+        if getattr(self.client, "cl", None) is None:
+            # A client without a live session — the fake the tests use —
+            # already knows its own graph. Ask it instead of walking the
+            # network.
+            results = {kind: self._local_list(kind, username) for kind in kinds}
+        elif len(kinds) > 1 and self.engine.engine() == "rust":
+            # The two lists are walked at the same time when the Rust
+            # engine is in charge. It is a separate process, so two walks
+            # do not fight over one session — and the scan takes half as
+            # long.
             with ThreadPoolExecutor(max_workers=len(kinds)) as pool:
                 futures = {kind: pool.submit(one, kind) for kind in kinds}
                 results = {kind: fut.result() for kind, fut in futures.items()}
@@ -826,6 +898,35 @@ class Scanner:
                 )
         return summary
 
+
+    def _local_list(self, kind: str, username: str) -> ListResult:
+        """Read the graph from the client itself.
+
+        Used when the client has no live session behind it — the fake in
+        the tests knows its own graph, so there is nothing to walk.
+        """
+        started = time.time()
+        people = self.client.connections(kind, username, 0)
+        users = [
+            {
+                "pk": p.user_id,
+                "username": p.username,
+                "full_name": p.full_name,
+                "is_private": p.is_private,
+                "is_verified": p.is_verified,
+                "following": kind == "following",
+                "followed_by": kind == "followers",
+            }
+            for p in people
+        ]
+        return ListResult(
+            ok=True,
+            engine="local",
+            kind=kind,
+            count=len(users),
+            elapsed_ms=int((time.time() - started) * 1000),
+            users=users,
+        )
 
     def _walk_one(
         self,

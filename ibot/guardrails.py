@@ -204,7 +204,7 @@ class Guardrails:
         """Counts of the visible actions performed, today."""
         now = time.time()
         stats: dict[str, int] = {}
-        for kind in ("like", "unlike", "follow", "unfollow", "comment_reply", "story_reply", "story_post"):
+        for kind in ("follow", "unfollow"):
             stats[kind] = self.store.count(f"action:{kind}", day_start(now))
         return stats
 

@@ -1,29 +1,32 @@
-"""The inbox loop.
+"""The command loop.
 
-This is the heart of the bot: it reads the direct inbox over the API, works
-out which messages are new, and answers them.
+This is the heart of the bot: it reads the note-to-self conversation over
+the API, works out which messages are new, and runs the commands in them.
+
+The bot used to live in a customer inbox as well — it answered messages,
+had a reply book and an AI behind it. All of that is gone. What is left
+is a conversation with yourself, where every message is a command about
+who follows whom.
 
 Three things make it safe to leave running unattended:
 
 * **Fingerprints.** Every inbound message is hashed and stored, so a restart
-  never answers the same message twice — the reply is not lost when the
-  process dies mid-conversation, and a message is not answered twice when
-  Instagram returns the same thread on the next poll.
+  never runs the same command twice — the command is not lost when the
+  process dies mid-way, and a command is not run twice when Instagram
+  returns the same thread on the next poll.
 
-* **Guardrails.** Cooldowns, hourly and daily caps, and a randomised reply
-  delay. A person does not reply to five messages in four seconds, and a
-  bot that does looks like a bot.
+* **The self thread is cached.** The first poll finds the note-to-self
+  conversation; every poll after that reads that one conversation by id.
+  One request, not twenty.
 
-* **Confirm before counting.** A reply only counts once Instagram confirms
-  it. A failed send neither burns the quota nor starts the cooldown, so the
-  next poll retries it.
+* **Commands run in parallel.** Several commands in one message do not
+  wait for each other.
 """
 
 from __future__ import annotations
 
 import hashlib
 import queue
-import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,14 +35,13 @@ from dataclasses import dataclass, field
 from . import log
 from .client.base import Message, Thread
 from .guardrails import Guardrails
-from .rules import Rulebook
 
 log = log.get(__name__)
 
 
 @dataclass
 class PollResult:
-    """What one pass over the inbox produced."""
+    """What one pass over the conversation produced."""
 
     threads_seen: int = 0
     inbound: int = 0
@@ -70,12 +72,6 @@ def fingerprint_for(thread_id: str, sender: str, message_id: str, text: str) -> 
     push channel or comes out of the inbox API — so it is the one field the
     two paths agree on. The thread and the sender are only used for a
     message that arrives without an id.
-
-    (Mixing them in was how every command came to be run twice: the push
-    payload and the inbox disagree about the id of the note-to-self thread,
-    so the very same message got two different fingerprints, the duplicate
-    guard never fired, and a toggle like ``/autoview`` flipped itself back
-    off again on the second run.)
     """
     if message_id:
         raw = f"msg|{message_id}".encode("utf-8")
@@ -85,7 +81,7 @@ def fingerprint_for(thread_id: str, sender: str, message_id: str, text: str) -> 
 
 
 class DMBot:
-    """Polls the inbox and answers messages."""
+    """Polls the note-to-self conversation and runs the commands in it."""
 
     def __init__(
         self,
@@ -93,8 +89,6 @@ class DMBot:
         cfg,
         store,
         guardrails: Guardrails,
-        rulebook: Rulebook,
-        ai=None,
         command_router=None,
         risk=None,
     ):
@@ -102,8 +96,6 @@ class DMBot:
         self.cfg = cfg
         self.store = store
         self.guardrails = guardrails
-        self.rulebook = rulebook
-        self.ai = ai
         self.commands = command_router
         self.risk = risk
         self._marker = str(self.cfg.get("reply.marker", "") or "")
@@ -117,6 +109,8 @@ class DMBot:
         self._worker: threading.Thread | None = None
         self._push_lock = threading.Lock()
         self._push_done = 0
+        # The id of the note-to-self conversation, once it is known.
+        self._self_thread_id = ""
 
     # -------------------------------------------------------------- helpers
     def _quiet_until(self) -> float:
@@ -128,16 +122,6 @@ class DMBot:
         except (TypeError, ValueError):
             return 0.0
 
-    def _delay(self) -> int:
-        """How long to wait before answering. Humans are not instant."""
-        low = int(self.cfg.get("behaviour.reply_delay_min", 12) or 0)
-        high = int(self.cfg.get("behaviour.reply_delay_max", 55) or 0)
-        if high < low:
-            high = low
-        if high == 0:
-            return 0
-        return random.randint(low, high)
-
     def _decorate(self, text: str) -> str:
         return f"{self._marker} {text}".strip() if self._marker else text
 
@@ -147,58 +131,70 @@ class DMBot:
         except Exception:  # noqa: BLE001
             return ""
 
+    def _remembered_thread_id(self) -> str:
+        if self._self_thread_id:
+            return self._self_thread_id
+        if self.store is None:
+            return ""
+        try:
+            self._self_thread_id = str(self.store.kv_get("dm:self_thread_id", "") or "")
+        except Exception:  # noqa: BLE001
+            self._self_thread_id = ""
+        return self._self_thread_id
+
+    def _remember_thread_id(self, thread_id: str) -> None:
+        if not thread_id or thread_id == self._self_thread_id:
+            return
+        self._self_thread_id = thread_id
+        if self.store is not None:
+            try:
+                self.store.kv_set("dm:self_thread_id", thread_id)
+            except Exception:  # noqa: BLE001
+                pass
+
     # ---------------------------------------------------------------- prime
     def prime(self) -> int:
-        """Record everything in the inbox as seen without answering anything.
+        """Record everything in the conversation as seen without running it.
 
-        Run this on the first start so the bot does not reply to a backlog
-        of messages from before it existed.
+        Run this on the first start so the bot does not act on a backlog of
+        commands from before it existed.
         """
         count = 0
-        for thread in self._threads():
-            for msg in thread.messages:
-                if msg.is_self:
-                    continue
-                fp = fingerprint_for(thread.id, msg.user_id, msg.id, msg.text)
-                if self.guardrails.record_inbound(thread.id, fp, detail="primed"):
-                    count += 1
+        thread = self._self_thread()
+        for msg in (thread.messages if thread else []):
+            fp = fingerprint_for(thread.id, msg.user_id, msg.id, msg.text)
+            if self.guardrails.record_inbound(thread.id, fp, detail="primed"):
+                count += 1
         log.info("primed %d messages", count)
         return count
 
-    def _threads(self) -> list[Thread]:
-        """The conversations to read.
-
-        Message requests are only read when ``accept_requests`` is on. A
-        request has no composer until it is accepted, so there is nowhere to
-        send the answer — and skipping them entirely means the message is
-        still waiting, unanswered, on the day you decide to accept.
-        """
-        amount = int(self.cfg.get("behaviour.thread_count", 25) or 25)
-        threads = self.client.threads(amount=amount)
-        if bool(self.cfg.get("behaviour.read_requests", True)):
+    def _self_thread(self) -> Thread | None:
+        """The note-to-self conversation — the only one the bot reads."""
+        known = self._remembered_thread_id()
+        if known:
             try:
-                pending = self.client.pending_threads(amount=10)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not read the request inbox: %s", exc)
-                pending = []
-            if bool(self.cfg.get("behaviour.accept_requests", False)):
-                threads += pending
-            else:
-                for t in pending:
-                    log.info(
-                        "message request from %s is waiting (accept_requests is off)",
-                        t.peer,
-                    )
-        return threads
+                thread = self.client.thread(known)
+            except Exception:  # noqa: BLE001
+                thread = None
+            if thread is not None:
+                return thread
+
+        amount = int(self.cfg.get("behaviour.thread_count", 20) or 20)
+        threads = self.client.threads(amount=amount)
+        for thread in threads:
+            if thread.is_self:
+                self._remember_thread_id(thread.id)
+                return thread
+        return None
 
     # ----------------------------------------------------------------- poll
     def poll_once(self) -> PollResult:
-        """One pass over the inbox."""
+        """One pass over the conversation."""
         result = PollResult()
         own_id = self._own_id()
 
         try:
-            threads = self._threads()
+            thread = self._self_thread()
         except Exception as exc:  # noqa: BLE001
             result.errors.append(f"inbox: {exc}")
             result.needs_reauth = bool(getattr(exc, "needs_reauth", False))
@@ -208,22 +204,19 @@ class DMBot:
                     exc,
                 )
             else:
-                log.error("could not read the inbox: %s", exc)
+                log.error("could not read the conversation: %s", exc)
             return result
 
-        result.threads_seen = len(threads)
+        if thread is None:
+            result.errors.append("the note-to-self conversation was not found")
+            return result
 
-        # Commands go to you, customers go to customers. The commands are
-        # independent of each other, so they run at the same time — that is
-        # the difference between a command landing in a second and a
-        # command landing after the whole inbox has been read.
+        result.threads_seen = 1
+
         commands: list[tuple[Thread, Message]] = []
-        for thread in threads:
-            for msg in sorted(thread.messages, key=lambda m: m.timestamp or 0):
-                if msg.is_self or (own_id and msg.user_id == own_id):
-                    commands.append((thread, msg))
-                else:
-                    self._handle_message(thread, msg, result)
+        for msg in sorted(thread.messages, key=lambda m: m.timestamp or 0):
+            if msg.is_self or (own_id and msg.user_id == own_id):
+                commands.append((thread, msg))
 
         if commands:
             def run_command(item: tuple[Thread, Message]) -> None:
@@ -233,7 +226,7 @@ class DMBot:
                 except Exception as exc:  # noqa: BLE001
                     log.error("command %r failed: %s", msg.text, exc)
 
-            workers = int(self.cfg.get("speed.commands_parallel", 8) or 8)
+            workers = int(self.cfg.get("speed.commands_parallel", 16) or 16)
             if workers > 1 and len(commands) > 1:
                 with ThreadPoolExecutor(max_workers=min(workers, len(commands))) as pool:
                     list(pool.map(run_command, commands))
@@ -248,7 +241,8 @@ class DMBot:
         """Queue a message that arrived over the push channel.
 
         The push payload already carries the text, the thread and the
-        sender, so the bot can answer without reading the inbox at all.
+        sender, so the bot can answer without reading the conversation at
+        all.
 
         The work is handed to a worker thread rather than done here: the
         reply delay means this call can take a minute, and the push
@@ -260,11 +254,7 @@ class DMBot:
         self._push_queue.put(push)
 
     def drain(self, timeout: float = 2.0) -> None:
-        """Wait until everything that arrived over the push channel is done.
-
-        The push channel answers in a worker thread, so anything that wants
-        to see the answer has to wait for it.
-        """
+        """Wait until everything that arrived over the push channel is done."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._push_lock:
@@ -297,29 +287,11 @@ class DMBot:
         if not str(getattr(push, "message_id", "") or "").strip():
             # Without an id there is no way to tell this message apart from
             # the copy the inbox hands over on the next poll. Leave it to the
-            # inbox — a command must never run twice.
+            # poll — a command must never run twice.
             log.info("a push message arrived without an id — leaving it to the poll")
             return
-        # The push may or may not have flagged the message as ours, so the
-        # account id is checked as well.
         own_id = self._own_id()
         is_self = bool(push.is_self) or bool(own_id and push.user_id == own_id)
-
-        if is_self:
-            # A command sent to yourself.
-            thread = Thread(id=push.thread_id, title="", usernames=[], user_ids=[])
-            msg = Message(
-                id=push.message_id,
-                thread_id=push.thread_id,
-                text=push.text,
-                user_id=push.user_id,
-                username="",
-                timestamp=push.timestamp,
-                is_self=True,
-            )
-            result = PollResult()
-            self._handle_command(thread, msg, result)
-            return
 
         thread = Thread(id=push.thread_id, title="", usernames=[], user_ids=[])
         msg = Message(
@@ -329,123 +301,54 @@ class DMBot:
             user_id=push.user_id,
             username="",
             timestamp=push.timestamp,
-            is_self=False,
+            is_self=is_self,
         )
         result = PollResult()
-        self._handle_message(thread, msg, result)
-
-    def _handle_message(self, thread: Thread, msg: Message, result: PollResult) -> None:
-        fp = fingerprint_for(thread.id, msg.user_id, msg.id, msg.text)
-        if not self.guardrails.record_inbound(thread.id, fp, detail=msg.text[:120]):
-            result.skipped += 1
-            return
-        result.inbound += 1
-
-        if bool(self.cfg.get("behaviour.baseline_only", False)):
-            log.info("baseline: %s said %r", thread.peer, msg.text[:120])
-            return
-
-        if self._quiet_until() > time.time():
-            log.info("quiet period: not answering %r", msg.text[:60])
-            return
-
-        decision = self.guardrails.check(thread.id)
-        if not decision.allowed:
-            result.blocked += 1
-            log.info("not answering %s: %s", thread.peer, decision.reason)
-            return
-
-        reply, source = self._choose_reply(msg.text)
-        if not reply:
-            result.skipped += 1
-            return
-
-        # The risk guard has the last word: it knows about the global gap
-        # between visible actions, the daily ceiling, the warm-up ramp and
-        # whether the same text went out recently.
-        if self.risk is not None:
-            risk_decision = self.risk.check_reply(text=reply)
-            if not risk_decision.allowed:
-                result.blocked += 1
-                log.info("not answering %s: %s", thread.peer, risk_decision.reason)
-                return
-
-        delay = self._delay()
-        if delay:
-            time.sleep(delay)
-
-        sent = self.client.send_text(thread.id, self._decorate(reply))
-        if not sent.ok:
-            result.failed += 1
-            result.errors.append(f"send failed: {sent.detail}")
-            log.error("could not answer %s: %s", thread.peer, sent.detail)
-            return
-
-        # Only now does the reply count.
-        self.guardrails.record_reply(thread.id, detail=source)
-        if self.risk is not None:
-            self.risk.record_reply(text=reply, target=thread.id)
-        result.replied += 1
-        log.info("answered %s via %s", thread.peer, source)
-
-        try:
-            self.client.mark_seen(thread.id)
-        except Exception:  # noqa: BLE001
-            pass
+        if is_self:
+            self._handle_command(thread, msg, result)
+        else:
+            # Somebody else wrote to us. The bot does not answer people.
+            log.info("a message from %s was ignored — this bot only takes commands", push.user_id)
 
     def _handle_command(self, thread: Thread, msg: Message, result: PollResult) -> None:
-        """A message from yourself is a command, not a customer message."""
+        """A message from yourself is a command."""
         if self.commands is None:
             return
-        if not msg.text.strip().startswith("/"):
+        text = (msg.text or "").strip()
+        if not text.startswith("/"):
             return
+        if self._quiet_until() > time.time():
+            log.info("quiet period: not running %r", text[:60])
+            result.skipped += 1
+            return
+
         fp = fingerprint_for(thread.id, msg.user_id, msg.id, msg.text)
         if not self.guardrails.record_inbound(thread.id, fp, detail="command"):
             result.skipped += 1
             return
         try:
-            answer = self.commands.run(msg.text, thread)
+            answer = self.commands.run(text, thread)
         except Exception as exc:  # noqa: BLE001
-            log.error("command %r failed: %s", msg.text, exc)
+            log.error("command %r failed: %s", text, exc)
             answer = f"❌ that command failed: {exc}"
         with result.lock:
             result.commands += 1
         if not answer:
             return
-        # Support CommandResult (text + optional JSON/file attachments)
-        text = answer
-        files: list[str] = []
+
+        # Support CommandResult (text + optional JSON/file attachments).
+        # A plain string is the answer itself — it has no ``.text`` attribute.
         if hasattr(answer, "text"):
-            text = getattr(answer, "text", "") or ""
+            body = getattr(answer, "text", "") or ""
             files = list(getattr(answer, "files", None) or [])
-        if text:
-            self.client.send_text(thread.id, self._decorate(str(text)))
+        else:
+            body = str(answer)
+            files = []
+        if body:
+            self.client.send_text(thread.id, self._decorate(str(body)))
+            result.replied += 1
         for path in files:
             try:
-                if hasattr(self.client, "send_file"):
-                    self.client.send_file(thread.id, path)
-                elif hasattr(self.client, "send_photo"):
-                    self.client.send_photo(thread.id, path)
+                self.client.send_file(thread.id, path)
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not attach file %s: %s", path, exc)
-
-    # --------------------------------------------------------------- replies
-    def _choose_reply(self, text: str) -> tuple[str, str]:
-        """Pick the answer: the rulebook first, then the AI, then the default."""
-        reply, source = self.rulebook.reply_for(
-            text, str(self.cfg.get("reply.default_reply", "") or "")
-        )
-        if reply:
-            return reply, source
-
-        if self.ai is not None:
-            try:
-                ai_result = self.ai.generate(text)
-                ai_reply = getattr(ai_result, "text", "") or ""
-            except Exception as exc:  # noqa: BLE001
-                log.warning("the AI backend failed: %s", exc)
-                ai_reply = ""
-            if ai_reply:
-                return ai_reply, "ai"
-
-        return "", "none"

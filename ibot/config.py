@@ -31,204 +31,188 @@ DEFAULTS: dict[str, Any] = {
         # file is what makes the bot look like the same phone on every
         # start — without it Instagram sees a new device each time.
         "settings_file": "state/session.json",
+        # When Instagram revokes the session, the bot waits this long before
+        # it tries to log in again. Every attempt is a login call, and
+        # Instagram counts those against the account.
+        "dead_retry_gap_seconds": 900,
     },
     "network": {
         # The proxy is only needed if the account is used from a country
         # Instagram does not expect. Leave it empty otherwise.
         "proxy": "",
-        # A small random delay between API calls, in seconds. It looks human
-        # and it keeps the request rate far away from any limit.
-        "delay_range": [1, 3],
-        "request_timeout": 10,
+        # A small random delay between API calls, in seconds. Turbo mode
+        # already skips this while a scan is running.
+        "delay_range": [0.05, 0.2],
+        "request_timeout": 20,
         "session_retries": 3,
     },
-    "state": {
-        "database": "state/igbot.db",
-    },
+    # How fast the bot works.
     "speed": {
-        # How many things are read at the same time.
-        "commands_parallel": 8,
-        # How many names Instagram gives back per page.
+        # Which engine reads the connection lists.
+        #   auto   — the Rust engine when it is built, Python otherwise
+        #   rust   — always the Rust engine (it fails if it is not built)
+        #   python — always Python
+        "engine": "auto",
+        # How many things happen at the same time.
+        "commands_parallel": 16,
+        # How many names Instagram gives back per page. 200 is the most the
+        # private API hands over in one go.
         "page_size": 200,
         # Drop the human pause while a read-only scan is running.
         "turbo": True,
         # A pause between the pages of a scan, in milliseconds.
         "request_delay_ms": 40,
     },
+    # Where the follower and following lists are kept.
+    "scan": {
+        "out_dir": "state/scan",
+    },
+    # Long commands run in the background so the bot keeps answering.
     "jobs": {
-        # How many long commands may run at the same time.
         "max_parallel": 3,
-        # How often a running job posts its progress, in seconds.
         "progress_interval_seconds": 8,
     },
-    "requests": {
-        # The request desk. Off by default: accepting a message request
-        # is visible to the sender, so it is the account owner's call.
-        "auto_accept": False,
-        # How often the requests inbox is looked at, in seconds.
-        "every_seconds": 20,
-        # Only accept requests that read like a collaboration.
-        "only_collab": False,
-        # Only accept requests from people you already follow.
-        "following_only": False,
-        # Words that make a request count as a collaboration. Empty means
-        # the built-in list is used.
-        "collab_keywords": [],
-        # Names that are never accepted, separated by commas.
-        "block_list": "",
-        # How many requests may be accepted in one hour.
-        "max_per_hour": 20,
-        # How many requests are read per pass.
-        "amount": 20,
-        # The pause between two acceptances, in seconds.
-        "gap_min": 4,
-        "gap_max": 12,
-        # Say so in the note-to-self conversation when one is accepted.
-        "notify": True,
-    },
-    "unfollow": {
-        # The master switch for removing the accounts that do not follow
-        # back. Nothing is removed while this is false.
+    # Following people.
+    "follow": {
         "enabled": True,
-        # Rehearse instead of act.
+        # The pause between two follows, in seconds.
+        "gap_min": 2,
+        "gap_max": 5,
+        # How many follows happen at the same time. The Rust engine does
+        # them in parallel; this is how many.
+        "concurrency": 3,
+        # How many in one run. 0 means no limit.
+        "limit": 0,
+    },
+    # Removing people.
+    "unfollow": {
+        # Master switch. Nothing is removed while this is false.
+        "enabled": True,
+        # The switch for the big one — removing everybody.
+        "all_enabled": True,
+        # Rehearsal. Off means the command acts immediately.
         "dry_run": False,
         # How many to remove in one run. 0 means no limit.
         "limit": 0,
+        # How many in the "unfollow everybody" run. 0 means no limit.
+        "all_limit": 0,
         # The pause between two removals, in seconds.
         "gap_min": 2,
         "gap_max": 5,
-        # A longer pause every so many removals, in seconds.
-        "breather_every": 25,
-        "breather_min": 25,
-        "breather_max": 75,
-        # Ask Instagram whether the account still follows back, right
-        # before it is removed.
-        "verify_first": True,
+        # How many removals happen at the same time.
+        "concurrency": 4,
         # Accounts that are never removed, separated by commas.
         "whitelist": "",
         # Skip the verified accounts / the private accounts.
         "skip_verified": False,
         "skip_private": False,
+        # Ask Instagram, right before each removal, whether that account
+        # still follows back. The scan that runs first already knows, so
+        # this is off by default — it costs one request per account.
+        "verify_first": False,
+        # A longer pause every so many removals.
+        "breather_every": 25,
+        "breather_min": 25,
+        "breather_max": 75,
+    },
+    # The accounts Instagram suggests.
+    "suggestions": {
+        "enabled": True,
+        # How often the automatic run happens, in seconds.
+        "every_seconds": 900,
+        # How many are followed in one automatic run.
+        "follow_per_run": 10,
+        # The accounts the suggestion list is built from when Instagram
+        # refuses to chain for your own account. Comma separated names.
+        "anchors": "",
+        # How many anchors are used.
+        "anchor_count": 2,
+        # How long a fetched suggestion list is reused, in seconds.
+        "cache_seconds": 600,
+    },
+    # Following another account's followers.
+    "steal": {
+        "enabled": True,
+        # How many of their followers are read.
+        "limit": 50,
+        # The smallest account that still counts as "active". 0 = any.
+        "min_followers": 0,
+        # Private accounts are skipped by default — a follow request is
+        # never confirmed and they never follow back.
+        "skip_private": True,
+        "skip_verified": False,
+    },
+    "state": {
+        "database": "state/igbot.db",
     },
     "behaviour": {
-        "poll_seconds": 45,
-        "thread_count": 25,
-        "read_requests": True,
-        "reply_delay_min": 12,
-        "reply_delay_max": 55,
-        "cooldown_seconds": 900,
-        "hourly_cap": 8,
-        "daily_cap": 25,
-        "global_daily_cap": 120,
+        # How often the conversation is read, in seconds.
+        "poll_seconds": 5,
+        # How many conversations are read when the note-to-self thread is
+        # not known yet.
+        "thread_count": 20,
+        # How long to wait before answering. Commands are answered at once.
+        "reply_delay_min": 0,
+        "reply_delay_max": 2,
+        # Reply caps. The bot only answers itself, so these are off.
+        "hourly_cap": 0,
+        "daily_cap": 0,
+        "global_daily_cap": 0,
+        # True = read the commands, never run them.
         "baseline_only": False,
-        "accept_requests": False,
-        "automations_every_seconds": 900,
-        # Caps for the *visible* actions — likes, follows, story replies.
-        # These are tighter than the DM caps on purpose: a burst of follows
-        # and likes is what makes an account look automated.
+        # The caps for the visible actions.
         "action_caps": {
-            "like": {"hourly": 20, "daily": 100},
-            "unlike": {"hourly": 20, "daily": 100},
-            "follow": {"hourly": 5, "daily": 20},
-            "unfollow": {"hourly": 5, "daily": 20},
-            "comment_reply": {"hourly": 8, "daily": 30},
-            "story_reply": {"hourly": 5, "daily": 20},
-            "story_view": {"hourly": 20, "daily": 80},
-            "story_like": {"hourly": 20, "daily": 80},
-            "story_post": {"hourly": 2, "daily": 6},
+            "follow": {"hourly": 60, "daily": 300},
+            # 0 = unlimited — a cleanup is not interrupted by a counter.
+            "unfollow": {"hourly": 0, "daily": 0},
         },
     },
-    "automations": {
-        # Off by default. A reaction rule is a visible action triggered by
-        # someone else's action, so it is opt-in like everything else.
-        "enabled": False,
-        "rules": [],
-        "schedules": [],
-        # The default state of each automatic action. The /auto commands in
-        # the DM change these at runtime.
-        "default_view": False,
-        "default_like": False,
-        "default_story": False,
-        "default_follow": False,
-        "default_comment": False,
-        "default_note": True,
-        "default_welcome": False,
-        "default_storypost": False,
-        # The message a new follower gets. {username} and {name} are filled in.
-        "welcome_message": "Thanks for following! If you have any questions, just send us a message.",
-        # The answer a new comment gets.
-        "comment_message": "Thanks for the comment! {username} — we really appreciate it.",
-        # How many of your own posts to check for comments.
-        "comment_posts": 3,
-        # A folder of photos that are published as stories, one per run.
-        "story_folder": "",
-        "story_caption": "",
-    },
+    # The risk controls. These are the rules that keep the account from
+    # looking automated.
     "risk": {
-        # How many API calls the bot may make in an hour. Instagram's own
-        # limits are far higher, but a bot that makes a few hundred calls
-        # an hour looks exactly like a person using the app.
+        # How many API calls per hour.
         "requests_per_hour": 600,
-        # The total number of visible actions per day — likes, follows,
-        # story views, comments, welcomes — whatever the per-kind caps say.
-        "daily_visible_ceiling": 60,
-        # The pause between any two visible actions, in seconds. The bot
-        # picks a random time inside this range.
-        "min_visible_gap_seconds": 20,
-        "max_visible_gap_seconds": 75,
+        # The total number of visible actions per day.
+        "daily_visible_ceiling": 2000,
+        # The pause between any two visible actions, in seconds.
+        "min_visible_gap_seconds": 1,
+        "max_visible_gap_seconds": 4,
         # How many visible actions may happen inside one burst window.
-        "burst_limit": 3,
-        "burst_window_seconds": 600,
+        "burst_limit": 30,
+        "burst_window_seconds": 120,
         # The same text is never sent twice inside this window.
         "dedupe_hours": 12,
-        # A new account is allowed very little at first: the budget is
-        # 15% on day 1, 40% after two days, 70% after six, and the full
-        # amount after thirteen.
+        # A new account is allowed very little at first.
         "warmup_days": [2, 6, 13],
         # How long the bot stops acting when Instagram pushes back.
         "safe_mode_minutes": 60,
     },
+    # Which app identity the bot wears.
     "protocol": {
-        # How often the bot checks whether its app identity still works.
         "reprobe_seconds": 86400,
-        # Where the working identity is remembered.
         "protocol_file": "state/protocol.json",
     },
+    # Instagram's push channel: answers come in seconds instead of waiting
+    # for the next poll. The bot falls back to polling if it cannot connect.
     "realtime": {
-        # Use Instagram's push channel. When it works, answers go out in
-        # seconds instead of waiting for the next poll.
         "enabled": True,
     },
+    "reply": {
+        # A marker in front of every answer, so you can tell them apart in
+        # the conversation.
+        "marker": "",
+    },
+    # The HTTP control API.
     "api": {
         "enabled": False,
         "port": 8000,
     },
     "keepalive": {
         # Pings the bot's own health endpoint so a free Render instance is
-        # never put to sleep while it is waiting for a customer.
+        # never put to sleep while it is waiting for a command.
         "enabled": True,
         "host": "127.0.0.1",
         "interval_seconds": 240,
-    },
-    "reply": {
-        "default_reply": "Thanks for reaching out! We've got your message and will reply shortly.",
-        # Put a marker in front of every answer so it is obvious which
-        # messages are from the bot. Set it to "" to turn it off.
-        "marker": "",
-        "rules": [],
-        "ai": {
-            "enabled": False,
-            "endpoint": "",
-            "api_key_env": "OPENAI_API_KEY",
-            "model": "gpt-4o-mini",
-            "timeout": 20,
-            "max_tokens": 160,
-        },
-    },
-    "publishing": {
-        "caption_file": "",
-        "media_file": "",
-        "media_url": "",
     },
     "logging": {
         "level": "INFO",
@@ -258,14 +242,7 @@ def _apply_env(cfg: dict) -> dict:
         "IGBOT_PASSWORD": ("account", "password"),
         "IGBOT_PROXY": ("network", "proxy"),
         "IGBOT_POLL_SECONDS": ("behaviour", "poll_seconds"),
-        "IGBOT_DEFAULT_REPLY": ("reply", "default_reply"),
-        "IGBOT_AI_ENDPOINT": ("reply", "ai", "endpoint"),
-        "IGBOT_AI_KEY": ("reply", "ai", "api_key"),
-        "IGBOT_AI_MODEL": ("reply", "ai", "model"),
-        "IGBOT_AI_ENABLED": ("reply", "ai", "enabled"),
         "IGBOT_BASELINE_ONLY": ("behaviour", "baseline_only"),
-        "IGBOT_ACCEPT_REQUESTS": ("behaviour", "accept_requests"),
-        "IGBOT_AUTOMATIONS_ENABLED": ("automations", "enabled"),
         "IGBOT_REALTIME_ENABLED": ("realtime", "enabled"),
         "IGBOT_RISK_CEILING": ("risk", "daily_visible_ceiling"),
         "IGBOT_PROTOCOL_FILE": ("protocol", "protocol_file"),
@@ -274,6 +251,8 @@ def _apply_env(cfg: dict) -> dict:
         "IGBOT_KEEPALIVE_ENABLED": ("keepalive", "enabled"),
         "IGBOT_LOG_LEVEL": ("logging", "level"),
         "IGBOT_LOG_FILE": ("logging", "file"),
+        "IGBOT_UNFOLLOW_ENABLED": ("unfollow", "enabled"),
+        "IGBOT_FOLLOW_ENABLED": ("follow", "enabled"),
     }
     for var, path in mapping.items():
         if var not in env:

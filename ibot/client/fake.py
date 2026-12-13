@@ -1,9 +1,14 @@
 """An in-memory fake Instagram.
 
-The tests run against this, which means the whole bot — inbox polling, the
-rulebook, the guardrails, the command router — is exercised without a network
-connection and without an account. That is the difference between a suite that
-runs in a second on a Render free tier and one that needs a live login.
+The tests run against this, which means the whole bot — the inbox poll,
+the guardrails, the command router and the graph logic — is exercised
+without a network connection and without an account. That is the difference
+between a suite that runs in a second on a Render free tier and one that
+needs a live login.
+
+The fake keeps a real graph: who follows whom. The commands work on that
+graph, so a test can set up "you follow alice, bob and carol; only alice
+follows you back" and check that the cleanup removes exactly bob and carol.
 """
 
 from __future__ import annotations
@@ -14,13 +19,9 @@ from typing import Any
 
 from .base import (
     BaseClient,
-    Comment,
-    Media,
     Message,
-    Note,
     Profile,
     SendResult,
-    Story,
     Thread,
 )
 
@@ -35,10 +36,6 @@ class FakeClient(BaseClient):
         self.own_username = own_username
         self._ids = itertools.count(1000)
         self._threads: dict[str, Thread] = {}
-        self._notes: list[Note] = []
-        self._stories: dict[str, list[Story]] = {}
-        self._media: dict[str, Media] = {}
-        self._comments: dict[str, list[Comment]] = {}
         self._profiles: dict[str, Profile] = {
             own_username: Profile(
                 user_id=own_user_id,
@@ -53,28 +50,39 @@ class FakeClient(BaseClient):
         self._graph: bool | None = None
         self._graph_followers: set[str] = set()
         self._graph_following: set[str] = set()
-        self._seen: list[str] = []
+        # The graphs of other accounts: username -> [followers, following].
+        self._user_graphs: dict[str, list[set[str]]] = {}
+        self._suggestions: list[str] = []
+        self._requests: set[str] = set()
         self.sent: list[tuple[str, str]] = []
-        self.liked: list[str] = []
         self.followed: list[str] = []
         self.unfollowed: list[str] = []
-        self.reacted: list[tuple[str, str, str]] = []
-        self.blocked: list[str] = []
-        self.muted: list[str] = []
-        self.archived: list[str] = []
         self.approved: list[str] = []
         self.declined: list[str] = []
-        self.published: list[tuple[str, str, str]] = []
-        self.fail_next: Exception | None = None
+        # Set to a number to make the next calls fail — used to test the
+        # error paths.
+        self.fail_after: int | None = None
+        self.calls = 0
 
-    # -------------------------------------------------------------- helpers
+    # ------------------------------------------------------------- helpers
     def _next_id(self) -> str:
         return str(next(self._ids))
 
     def _maybe_fail(self):
-        if self.fail_next is not None:
-            exc, self.fail_next = self.fail_next, None
-            raise exc
+        self.calls += 1
+        if self.fail_after is not None and self.calls > self.fail_after:
+            raise RuntimeError("the fake client was told to fail")
+
+    def add_profile(self, username: str, **kwargs) -> Profile:
+        """Register an account the fake knows about."""
+        profile = Profile(
+            user_id=str(kwargs.pop("user_id", abs(hash(username)) % 100000)),
+            username=username,
+            full_name=kwargs.pop("full_name", username),
+            **kwargs,
+        )
+        self._profiles[username] = profile
+        return profile
 
     def add_thread(
         self,
@@ -135,126 +143,48 @@ class FakeClient(BaseClient):
         return self._profiles[self.own_username]
 
     def profile(self, username: str) -> Profile:
-        clean = username.lstrip("@")
-        if clean not in self._profiles:
-            raise KeyError(clean)
-        return self._profiles[clean]
+        name = (username or "").lstrip("@")
+        if name not in self._profiles:
+            raise KeyError(name)
+        return self._profiles[name]
 
     def user_id(self, username: str) -> str:
         return self.profile(username).user_id
 
     def search_users(self, query: str, amount: int = 10) -> list[Profile]:
-        q = query.lower()
-        return [p for p in self._profiles.values() if q in p.username.lower()][:amount]
+        needle = (query or "").lower().lstrip("@")
+        hits = [
+            p
+            for name, p in self._profiles.items()
+            if needle in name.lower() or needle in p.full_name.lower()
+        ]
+        return hits[:amount]
 
     # --------------------------------------------------------------- inbox
     def threads(self, amount: int = 20, box: str | None = None) -> list[Thread]:
-        # Pending requests live in their own folder, exactly as in the API.
-        return [t for t in self._threads.values() if not t.pending][:amount]
+        return list(self._threads.values())[:amount]
 
-    def pending_threads(self, amount: int = 20) -> list[Thread]:
-        return [t for t in self._threads.values() if t.pending][:amount]
+    def thread(self, thread_id: str, amount: int = 20) -> Thread:
+        return self._threads[thread_id]
 
     def send_text(self, thread_id: str, text: str) -> SendResult:
-        try:
-            self._maybe_fail()
-        except Exception as exc:  # noqa: BLE001
-            # The real client reports a failed send instead of raising.
-            return SendResult(False, detail=str(exc))
-        if thread_id not in self._threads:
-            return SendResult(False, detail=f"no such thread {thread_id}")
+        self._maybe_fail()
         self.sent.append((thread_id, text))
-        msg = self.add_message(thread_id, text, is_self=True)
-        return SendResult(True, message_id=msg.id, thread_id=thread_id)
+        return SendResult(True, message_id=self._next_id(), thread_id=thread_id)
+
+    def send_file(self, thread_id: str, path: str) -> SendResult:
+        self.sent.append((thread_id, f"file:{path}"))
+        return SendResult(True, thread_id=thread_id)
+
+    def mark_seen(self, thread_id: str) -> bool:
+        return True
 
     def send_to_user(self, username: str, text: str) -> SendResult:
         self._maybe_fail()
         self.sent.append((username, text))
         return SendResult(True, message_id=self._next_id())
 
-    def send_photo(self, thread_id: str, path: str, caption: str = "") -> SendResult:
-        return self.send_text(thread_id, f"[photo {path}] {caption}".strip())
-
-    def mark_seen(self, thread_id: str) -> bool:
-        self._seen.append(thread_id)
-        if thread_id in self._threads:
-            self._threads[thread_id].unread = False
-        return True
-
-    def approve_request(self, thread_id: str) -> bool:
-        self.approved.append(thread_id)
-        if thread_id in self._threads:
-            self._threads[thread_id].pending = False
-        return True
-
-    def react(self, thread_id: str, message_id: str, emoji: str = "❤️") -> bool:
-        self.reacted.append((thread_id, message_id, emoji))
-        return True
-
-    # ------------------------------------------------------------- content
-    def stories(self, username: str) -> list[Story]:
-        return list(self._stories.get(username.lstrip("@"), []))
-
-    def add_story(self, username: str, count: int = 1) -> list[Story]:
-        items = [
-            Story(
-                pk=self._next_id(),
-                user_id=self._profiles[username].user_id,
-                username=username,
-                taken_at=time.time(),
-            )
-            for _ in range(count)
-        ]
-        self._stories[username] = items
-        return items
-
-    def view_stories(self, story_pks: list[str]) -> bool:
-        self._seen.extend(story_pks)
-        return True
-
-    def like_story(self, story_pk: str) -> bool:
-        self.liked.append(story_pk)
-        return True
-
-    def media(self, reference: str) -> Media:
-        for m in self._media.values():
-            if m.pk == reference or reference in m.pk:
-                return m
-        raise KeyError(reference)
-
-    def add_media(self, username: str, caption: str = "post") -> Media:
-        m = Media(
-            pk=self._next_id(),
-            user_id=self._profiles[username].user_id,
-            username=username,
-            caption=caption,
-            taken_at=time.time(),
-        )
-        self._media[m.pk] = m
-        return m
-
-    def like_media(self, media_pk: str) -> bool:
-        self.liked.append(media_pk)
-        return True
-
-    def unlike_media(self, media_pk: str) -> bool:
-        return True
-
-    def comments(self, media_pk: str, amount: int = 20) -> list[Comment]:
-        return self._comments.get(media_pk, [])[:amount]
-
-    def comment(self, media_pk: str, text: str) -> Comment:
-        c = Comment(pk=self._next_id(), text=text, user_id=self.own_user_id, username=self.own_username)
-        self._comments.setdefault(media_pk, []).append(c)
-        return c
-
-    def like_comment(self, comment_pk: str) -> bool:
-        self.liked.append(comment_pk)
-        return True
-
-    def user_posts(self, username: str, amount: int = 12) -> list[Media]:
-        return [m for m in self._media.values() if m.username == username][:amount]
-
+    # ---------------------------------------------------------- the graph
     def followers(self, username: str, amount: int = 50) -> list[Profile]:
         return self.connections("followers", username, amount)
 
@@ -266,6 +196,12 @@ class FakeClient(BaseClient):
 
         ``amount`` of 0 means all of them.
         """
+        name = (username or "").lstrip("@")
+        if name and name != self.own_username and name in self._user_graphs:
+            entry = self._user_graphs[name]
+            names = entry[0] if kind == "followers" else entry[1]
+            people = [self._profiles[n] for n in sorted(names) if n in self._profiles]
+            return people[:amount] if amount else people
         if self._graph is not None:
             names = self._graph_followers if kind == "followers" else self._graph_following
             people = [self._profiles[n] for n in sorted(names) if n in self._profiles]
@@ -284,25 +220,66 @@ class FakeClient(BaseClient):
                 Profile(user_id=str(abs(hash(name)) % 100000), username=name, full_name=name),
             )
 
+    def set_user_graph(
+        self,
+        username: str,
+        followers: list[str] | None = None,
+        following: list[str] | None = None,
+    ) -> None:
+        """The graph of another account — used by the steal tests."""
+        entry = self._user_graphs.setdefault(username, [set(), set()])
+        if followers is not None:
+            entry[0] = set(followers)
+        if following is not None:
+            entry[1] = set(following)
+        for name in entry[0] | entry[1]:
+            self._profiles.setdefault(
+                name,
+                Profile(user_id=str(abs(hash(name)) % 100000), username=name, full_name=name),
+            )
+
+    def set_suggestions(self, usernames: list[str]) -> None:
+        """The accounts Instagram suggests, for the tests."""
+        self._suggestions = list(usernames)
+        for name in usernames:
+            self._profiles.setdefault(
+                name,
+                Profile(user_id=str(abs(hash(name)) % 100000), username=name, full_name=name),
+            )
+
     def follow(self, username: str) -> bool:
+        self._maybe_fail()
         self.followed.append(username)
         self._following.add(username)
         return True
 
     def unfollow(self, username: str) -> bool:
+        self._maybe_fail()
+        self.unfollowed.append(username)
         self._following.discard(username)
         return True
 
-    def follow_by_id(self, user_id: str, username: str = "") -> bool:
-        self.followed.append(username or user_id)
+    def _name_of(self, user_id: str, username: str = "") -> str:
+        """The name of an account, when only the id is known."""
         if username:
-            self._following.add(username)
+            return username
+        for name, profile in self._profiles.items():
+            if str(profile.user_id) == str(user_id):
+                return name
+        return str(user_id)
+
+    def follow_by_id(self, user_id: str, username: str = "") -> bool:
+        self._maybe_fail()
+        name = self._name_of(user_id, username)
+        self.followed.append(name)
+        self._following.add(name)
         return True
 
     def unfollow_by_id(self, user_id: str, username: str = "") -> bool:
-        self.unfollowed.append(username or user_id)
-        if username:
-            self._following.discard(username)
+        self._maybe_fail()
+        name = self._name_of(user_id, username)
+        self.unfollowed.append(name)
+        self._following.discard(name)
         return True
 
     def friendship_status(self, user_id: str) -> tuple[bool, bool]:
@@ -318,138 +295,41 @@ class FakeClient(BaseClient):
         followed_by = name in self._graph_followers
         return (following, followed_by)
 
-    # ------------------------------------------------------------ the tray
-    def stories_tray(self, fill_items: bool = True) -> dict[str, list[Story]]:
-        """Everybody with a story — the shape the live client returns."""
-        return {
-            name: list(stories)
-            for name, stories in self._stories.items()
-            if stories
-        }
+    # -------------------------------------------------------- suggestions
+    def suggestions(self, amount: int = 50, force: bool = False) -> list[Profile]:
+        out: list[Profile] = []
+        for name in self._suggestions:
+            profile = self._profiles.get(name)
+            if profile is not None:
+                out.append(profile)
+            if len(out) >= amount:
+                break
+        return out
 
-    def tray_story_groups(self) -> dict[str, list[str]]:
-        """One tray call -> {username: [media id, ...]}."""
-        groups: dict[str, list[str]] = {}
-        for name, stories in self._stories.items():
-            if not stories:
-                continue
-            groups[name] = [s.pk for s in stories if s.pk]
-        return groups
-
-    def view_story_ids(self, media_ids: list[str]) -> bool:
-        """Mark a list of story media ids as seen."""
-        self.view_stories(media_ids)
-        return True
-
-    def view_tray_stories(self) -> tuple[int, int]:
-        """Mark every active story seen."""
-        pks = [s.pk for stories in self._stories.values() for s in stories]
-        self.view_stories(pks)
-        accounts = len([s for s in self._stories.values() if s])
-        return (len(pks), accounts)
-
-    def like_tray_stories(self) -> tuple[int, int]:
-        """Like every active story."""
-        pks = [s.pk for stories in self._stories.values() for s in stories]
-        for pk in pks:
-            self.like_story(pk)
-        accounts = len([s for s in self._stories.values() if s])
-        return (len(pks), accounts)
-
-    # --------------------------------------------------------------- notes
-    def notes(self) -> list[Note]:
-        return list(self._notes)
-
-    def add_note(self, username: str, text: str) -> Note:
-        note = Note(
-            id=self._next_id(),
-            user_id=self._profiles[username].user_id,
-            text=text,
-            username=username,
-            created_at=time.time(),
-            thread_id="notes",
-        )
-        self._notes.append(note)
-        return note
-
-    def create_note(self, text: str) -> Note | None:
-        return self.add_note(self.own_username, text)
-
-    # --------------------------------------------------------- moderation
-    def block(self, username: str) -> bool:
-        self.blocked.append(username)
-        return True
-
-    def unblock(self, username: str) -> bool:
-        if username in self.blocked:
-            self.blocked.remove(username)
-        return True
-
-    def mute_posts(self, username: str) -> bool:
-        self.muted.append(username)
-        return True
-
-    def unmute_posts(self, username: str) -> bool:
-        if username in self.muted:
-            self.muted.remove(username)
-        return True
-
-    def mute_stories(self, username: str) -> bool:
-        return self.mute_posts(username)
-
-    def unmute_stories(self, username: str) -> bool:
-        return self.unmute_posts(username)
-
-    def archive_thread(self, thread_id: str) -> bool:
-        self.archived.append(thread_id)
-        return True
-
-    def mute_thread(self, thread_id: str) -> bool:
-        return True
-
-    def unmute_thread(self, thread_id: str) -> bool:
-        return True
-
+    # ----------------------------------------------------- follow requests
     def follow_requests(self, amount: int = 20) -> list[Profile]:
-        return list(self._profiles.values())[:amount]
+        return [
+            self._profiles[name]
+            for name in sorted(self._requests)
+            if name in self._profiles
+        ][:amount]
+
+    def add_follow_request(self, username: str) -> None:
+        self._requests.add(username)
+        self._profiles.setdefault(
+            username,
+            Profile(user_id=str(abs(hash(username)) % 100000), username=username, full_name=username),
+        )
 
     def approve_follow_request(self, username: str) -> bool:
         self.approved.append(username)
+        self._requests.discard(username)
         return True
 
     def decline_follow_request(self, username: str) -> bool:
         self.declined.append(username)
+        self._requests.discard(username)
         return True
-
-    # -------------------------------------------------------------- extras
-    def highlights(self, username: str) -> list[dict]:
-        return [{"id": "1", "title": "Highlights", "items": 3}]
-
-    def story_viewers(self, story_pk: str) -> list[Profile]:
-        return list(self._profiles.values())[:5]
-
-    def insights(self) -> dict:
-        return {"impressions": 1234, "reach": 5678}
-
-    def reels(self, username: str, amount: int = 10) -> list[Media]:
-        return [m for m in self._media.values() if m.media_type == 8][:amount]
-
-    def thread_messages(self, thread_id: str, amount: int = 20) -> list[Message]:
-        thread = self._threads.get(thread_id)
-        return list(thread.messages)[-amount:] if thread else []
-
-    # ---------------------------------------------------------- publishing
-    def publish_photo(self, path: str, caption: str = "") -> Media | None:
-        self.published.append(("photo", path, caption))
-        return self.add_media(self.own_username, caption)
-
-    def publish_video(self, path: str, caption: str = "") -> Media | None:
-        self.published.append(("video", path, caption))
-        return self.add_media(self.own_username, caption)
-
-    def publish_story(self, path: str, caption: str = "") -> str:
-        self.published.append(("story", path, caption))
-        return self._next_id()
 
     # -------------------------------------------------------------- status
     def health(self) -> dict[str, Any]:

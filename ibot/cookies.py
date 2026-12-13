@@ -115,6 +115,11 @@ def parse_cookie_json(text: str) -> list[dict]:
                 cookie["expires"] = float(expiry)
         except (TypeError, ValueError):
             pass
+        # The browser gives the value as it stands, but a hand-written or
+        # exported one still carries the percent-encoding. Instagram's
+        # sessionid really does contain colons, and they must be decoded
+        # before the value is used.
+        cookie["value"] = unquote(cookie["value"])
         same_site = item.get("sameSite")
         if same_site in ("Strict", "Lax", "None"):
             cookie["sameSite"] = same_site

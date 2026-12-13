@@ -1,15 +1,18 @@
-"""The client contract.
+"""The client contract — following and unfollowing, nothing else.
 
-Every Instagram action the bot performs goes through one interface. Two
-implementations exist:
+The bot has exactly one job now: keep the follow graph in the shape the
+account owner wants it. Everything that is not about who follows whom was
+taken out, and this file is the proof of it: if a method is not here, the
+bot cannot do it, whatever the transport underneath happens to support.
+
+Two implementations exist:
 
 * :class:`ibot.client.ig.ApiClient` — talks to Instagram's own mobile API
   over plain HTTP. No browser, no Chromium, ~60 MB of RAM.
 * :class:`ibot.client.fake.FakeClient` — an in-memory fake used by the tests.
 
 Keeping the bot written against this contract is what makes the whole thing
-testable without an account, and it is what lets a browser-based backend be
-swapped in later without touching the business logic.
+testable without an account.
 """
 
 from __future__ import annotations
@@ -50,7 +53,6 @@ class Message:
     timestamp: float = 0.0
     is_self: bool = False
     item_type: str = "text"
-    media_url: str = ""
 
     @property
     def is_command(self) -> bool:
@@ -82,64 +84,6 @@ class Thread:
         """Best-effort name of the person on the other side."""
         others = self.other_users("")
         return others[0] if others else self.title
-
-
-@dataclass
-class Story:
-    """One story item."""
-
-    pk: str
-    user_id: str
-    username: str = ""
-    taken_at: float = 0.0
-    media_type: int = 1
-    item_type: str = "photo"
-    seen: bool = False
-
-
-@dataclass
-class Note:
-    """A note — the short-lived text posts in the DM inbox."""
-
-    id: str
-    user_id: str
-    text: str = ""
-    username: str = ""
-    created_at: float = 0.0
-    expires_at: float = 0.0
-    thread_id: str = ""
-    media_id: str = ""
-
-
-@dataclass
-class Media:
-    """A post, reel or carousel."""
-
-    pk: str
-    user_id: str
-    username: str = ""
-    caption: str = ""
-    taken_at: float = 0.0
-    like_count: int = 0
-    comment_count: int = 0
-    media_type: int = 1
-    has_liked: bool = False
-
-    @property
-    def url(self) -> str:
-        return f"https://www.instagram.com/p/{self.pk}/"
-
-
-@dataclass
-class Comment:
-    """A comment on a post."""
-
-    pk: str
-    text: str
-    user_id: str
-    username: str = ""
-    created_at: float = 0.0
-    has_liked: bool = False
 
 
 @dataclass
@@ -175,11 +119,16 @@ class BaseClient:
     def search_users(self, query: str, amount: int = 10) -> list[Profile]:
         raise NotImplementedError
 
-    # --------------------------------------------------------------- inbox
+    # ---------------------------------------------------------------- inbox
     def threads(self, amount: int = 20, box: str | None = None) -> list[Thread]:
         raise NotImplementedError
 
-    def pending_threads(self, amount: int = 20) -> list[Thread]:
+    def thread(self, thread_id: str, amount: int = 20) -> Thread:
+        """One conversation, read by its id.
+
+        The bot reads the same conversation over and over, so knowing its
+        id turns twenty requests a poll into one.
+        """
         raise NotImplementedError
 
     def send_text(self, thread_id: str, text: str) -> SendResult:
@@ -188,64 +137,25 @@ class BaseClient:
     def send_to_user(self, username: str, text: str) -> SendResult:
         raise NotImplementedError
 
-    def send_photo(self, thread_id: str, path: str, caption: str = "") -> SendResult:
-        raise NotImplementedError
-
     def send_file(self, thread_id: str, path: str) -> SendResult:
         raise NotImplementedError
 
     def mark_seen(self, thread_id: str) -> bool:
         raise NotImplementedError
 
-    def approve_request(self, thread_id: str) -> bool:
-        raise NotImplementedError
-
-    def react(self, thread_id: str, message_id: str, emoji: str = "❤️") -> bool:
-        raise NotImplementedError
-
-    # ------------------------------------------------------------- content
-    def stories(self, username: str) -> list[Story]:
-        raise NotImplementedError
-
-    def view_stories(self, story_pks: list[str]) -> bool:
-        raise NotImplementedError
-
-    def like_story(self, story_pk: str) -> bool:
-        raise NotImplementedError
-
-    def media(self, reference: str) -> Media:
-        raise NotImplementedError
-
-    def like_media(self, media_pk: str) -> bool:
-        raise NotImplementedError
-
-    def unlike_media(self, media_pk: str) -> bool:
-        raise NotImplementedError
-
-    def comments(self, media_pk: str, amount: int = 20) -> list[Comment]:
-        raise NotImplementedError
-
-    def comment(self, media_pk: str, text: str) -> Comment | None:
-        raise NotImplementedError
-
-    def like_comment(self, comment_pk: str) -> bool:
-        raise NotImplementedError
-
-    def user_posts(self, username: str, amount: int = 12) -> list[Media]:
-        raise NotImplementedError
-
-    def followers(self, username: str, amount: int = 50) -> list[Profile]:
-        raise NotImplementedError
-
-    def following(self, username: str, amount: int = 50) -> list[Profile]:
-        raise NotImplementedError
-
+    # ---------------------------------------------------------- the graph
     def connections(self, kind: str, username: str, amount: int = 0) -> list[Profile]:
         """Every follower or every following account.
 
         ``amount`` of 0 means the whole list — every page of the cursor
         chain, not just the first one.
         """
+        raise NotImplementedError
+
+    def followers(self, username: str, amount: int = 50) -> list[Profile]:
+        raise NotImplementedError
+
+    def following(self, username: str, amount: int = 50) -> list[Profile]:
         raise NotImplementedError
 
     def follow(self, username: str) -> bool:
@@ -273,41 +183,16 @@ class BaseClient:
         """
         raise NotImplementedError
 
-    # ------------------------------------------------------------- notes
-    def notes(self) -> list[Note]:
+    def suggestions(self, amount: int = 50) -> list[Profile]:
+        """The accounts Instagram itself suggests you follow.
+
+        This is the ``People you may know`` panel of the phone app. It is
+        the one list of follow targets that Instagram hands over without
+        being asked, so it is also the safest one to automate.
+        """
         raise NotImplementedError
 
-    def create_note(self, text: str) -> Note | None:
-        raise NotImplementedError
-
-    # --------------------------------------------------------- moderation
-    def block(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def unblock(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def mute_posts(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def unmute_posts(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def mute_stories(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def unmute_stories(self, username: str) -> bool:
-        raise NotImplementedError
-
-    def archive_thread(self, thread_id: str) -> bool:
-        raise NotImplementedError
-
-    def mute_thread(self, thread_id: str) -> bool:
-        raise NotImplementedError
-
-    def unmute_thread(self, thread_id: str) -> bool:
-        raise NotImplementedError
-
+    # ----------------------------------------------------- follow requests
     def follow_requests(self, amount: int = 20) -> list[Profile]:
         raise NotImplementedError
 
@@ -315,32 +200,6 @@ class BaseClient:
         raise NotImplementedError
 
     def decline_follow_request(self, username: str) -> bool:
-        raise NotImplementedError
-
-    # -------------------------------------------------------------- extras
-    def highlights(self, username: str) -> list[dict]:
-        raise NotImplementedError
-
-    def story_viewers(self, story_pk: str) -> list[Profile]:
-        raise NotImplementedError
-
-    def insights(self) -> dict:
-        raise NotImplementedError
-
-    def reels(self, username: str, amount: int = 10) -> list[Media]:
-        raise NotImplementedError
-
-    def thread_messages(self, thread_id: str, amount: int = 20) -> list[Message]:
-        raise NotImplementedError
-
-    # ---------------------------------------------------------- publishing
-    def publish_photo(self, path: str, caption: str = "") -> Media | None:
-        raise NotImplementedError
-
-    def publish_video(self, path: str, caption: str = "") -> Media | None:
-        raise NotImplementedError
-
-    def publish_story(self, path: str, caption: str = "") -> str:
         raise NotImplementedError
 
     # -------------------------------------------------------------- status

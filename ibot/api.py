@@ -6,12 +6,11 @@ actions.
 
 Design note — why actions are queued rather than run inline
 -----------------------------------------------------------
-Playwright's sync API is bound to the thread that created it, so an HTTP
-handler cannot safely drive the browser while the watch loop is using it.
-Rather than fight that, every *action* endpoint enqueues a task and returns
-immediately with the task id. The watch loop picks it up on its next pass,
-which is also the right thing for Instagram: an action that arrives from a
-webhook should not fire in the same millisecond.
+Every *action* endpoint enqueues a task and returns immediately with the
+task id. The watch loop picks it up on its next pass, which is also the
+right thing for Instagram: an action that arrives from a webhook should
+not fire in the same millisecond, and the session is only ever used by
+one thread.
 
 Read-only endpoints (stats, tasks, activity, health) read the SQLite state
 directly, which is safe from any thread.
@@ -135,12 +134,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._send({"actions": self._actions(int((query.get("limit") or ["25"])[0]))})
             return
 
-        if path.startswith("/api/profile/"):
-            username = path[len("/api/profile/"):]
-            self._send(self._enqueue_action("auto:follow_back", {"username": username},
-                                           f"profile lookup for @{username}"))
-            return
-
         if path == "/api/logs":
             lines = int((query.get("lines") or ["100"])[0])
             self._send({"lines": self._logs(lines)})
@@ -193,13 +186,9 @@ class _Handler(BaseHTTPRequestHandler):
                                             f"queued an unfollow for @{username}"))
             return
 
-        if path == "/api/like":
-            url = str(payload.get("url") or "").strip()
-            if not url:
-                self._send({"error": "url is required"}, status=400)
-                return
-            self._send(self._enqueue_action("auto:like_post", {"post_url": url},
-                                            f"queued a like for {url}"))
+        if path == "/api/suggestions":
+            self._send(self._enqueue_action("auto:suggestions", {},
+                                            "queued a suggestion run"))
             return
 
         self._send({"error": "not found", "path": path}, status=404)

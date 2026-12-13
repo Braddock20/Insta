@@ -901,10 +901,16 @@ class CommandRouter:
             # 1. Always refresh the graph so the list is current.
             if progress is not None:
                 progress("taking a fresh picture of the account…")
+            summary: dict = {}
             try:
-                self.scanner.scan(kinds=("followers", "following"), progress=progress)
+                summary = self.scanner.scan(
+                    kinds=("followers", "following"), progress=progress
+                ) or {}
             except Exception as exc:  # noqa: BLE001
                 log.warning("pre-unfollow scan failed (using last graph): %s", exc)
+
+            # A picture that is not the whole truth is not a picture.
+            self._require_the_truth(summary)
 
             rows = self._graph("nonfollowers")
             rows = self._filter_rows(rows, opts)
@@ -952,10 +958,14 @@ class CommandRouter:
                 # The preview also needs the fresh list to be honest.
                 if progress is not None:
                     progress("taking a fresh picture of the account…")
+                summary: dict = {}
                 try:
-                    self.scanner.scan(kinds=("followers", "following"), progress=progress)
+                    summary = self.scanner.scan(
+                        kinds=("followers", "following"), progress=progress
+                    ) or {}
                 except Exception as exc:  # noqa: BLE001
                     log.warning("pre-unfollow scan failed (using last graph): %s", exc)
+                self._require_the_truth(summary)
 
                 rows = self._filter_rows(self._graph("following"), opts)
                 limit = opts["limit"] or self._num("unfollow.all_limit", 0)
@@ -973,6 +983,9 @@ class CommandRouter:
                 lines.append("send  /unfollowall confirm  to do it for real.")
                 return self._with_json("\n".join(lines), names, "unfollowall_preview")
 
+            # The action trusts the picture the preview took, so that
+            # picture has to be one that was whole.
+            self._require_a_whole_graph()
             rows = self._filter_rows(self._graph("following"), opts)
             limit = opts["limit"] or self._num("unfollow.all_limit", 0)
             if limit:
@@ -981,6 +994,60 @@ class CommandRouter:
                 return "you are not following anybody"
             random.shuffle(rows)
             return self._unfollow_batch(rows, opts, progress, label="everybody")
+
+    # ---------------------------------------------------------- the truth
+    def _require_the_truth(self, summary: dict | None) -> None:
+        """Refuse to act on a picture that is not the whole truth.
+
+        Instagram answers a request it does not trust with an empty list
+        and no error at all. A graph that suddenly has no followers in it
+        says "everybody you follow does not follow you back", and the bot
+        would then unfollow all of them - on Instagram's word, not on the
+        account's. So a scan that did not come back whole stops here,
+        before a single request is sent.
+        """
+        summary = summary or {}
+        lists = summary.get("lists") or {}
+        if lists:
+            for kind, result in lists.items():
+                if not result.get("ok") or not result.get("complete", True):
+                    raise CommandError(
+                        f"the {kind} list came back with {result.get('count', 0)} of "
+                        f"{result.get('expected', 0)} - Instagram is not answering "
+                        "properly, so nobody is removed"
+                    )
+            if "diff" not in summary:
+                raise CommandError(
+                    "the picture is not complete - nobody is removed"
+                )
+            return
+        # The scan did not even finish. The stored graph is only good
+        # enough if it is whole and it was taken recently.
+        self._require_a_whole_graph()
+
+    def _require_a_whole_graph(self) -> None:
+        """The last scan has to have been the whole list, and it has to be fresh."""
+        if self.store is None:
+            return
+        max_age = self._num("unfollow.max_graph_age_minutes", 60) or 60
+        for kind in ("followers", "following"):
+            row = self.store.last_scan(kind)
+            if not row:
+                raise CommandError(
+                    f"there is no {kind} list yet - run /scan first, "
+                    "and nobody is removed"
+                )
+            if not int(row.get("complete") or 0):
+                raise CommandError(
+                    f"the last {kind} scan was not the whole list - "
+                    "run /scan first, and nobody is removed"
+                )
+            ts = float(row.get("ts") or 0)
+            if ts and max_age and (time.time() - ts) > max_age * 60:
+                raise CommandError(
+                    f"the last {kind} scan is old - run /scan first, "
+                    "and nobody is removed"
+                )
 
     def _unfollow_batch(self, rows: list[dict], opts: dict[str, Any], progress, label: str) -> str:
         """Unfollow a list of accounts, through the fast engine.

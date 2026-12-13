@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,17 +125,31 @@ class SessionManager:
         path = self.settings_path
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(client.get_settings(), indent=2), encoding="utf-8")
+            data = client.get_settings()
+            # The username is kept next to the session. When Instagram
+            # refuses the profile lookup, this is the only thing that
+            # still knows the name of the account.
+            data["username"] = str(getattr(client, "username", "") or "")
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             path.chmod(0o600)
         except OSError as exc:
             log.warning("could not save session file %s: %s", path, exc)
 
-    def _sessionid(self) -> str:
-        """Find a session cookie, if there is one.
+    def _cookie_text(self) -> str:
+        """The raw cookie, wherever it lives.
 
         ``IGBOT_SESSIONID`` wins because on Render the cookie lives in an
-        environment secret and there is no file to read.
+        environment secret and there is no file to read. It may hold either
+        the bare sessionid or the whole cookie line the browser copied -
+        both are what people paste, so both are read here.
         """
+        # A cookie that was installed at runtime is the newest one, and it
+        # wins. The environment variable is what a cold start falls back
+        # on; the installed cookie is what the operator asked for last.
+        installed = str(self._load_settings().get("installed_cookie") or "")
+        if installed:
+            return installed
+
         direct = (os.environ.get("IGBOT_SESSIONID") or "").strip()
         if direct:
             return direct
@@ -149,16 +164,156 @@ class SessionManager:
                     text = candidate.read_text(encoding="utf-8").strip()
                 else:
                     text = read_cookie_source(source)
-                cookies = parse_cookie_source(text)
-                sid = sessionid_from_cookies(cookies)
-                if sid:
-                    return sid
+                if text:
+                    return text
             except OSError as exc:
                 log.warning("could not read cookie file %s: %s", source, exc)
 
         saved = self._load_settings()
         cookies = saved.get("cookies") or {}
         return str(cookies.get("sessionid") or "")
+
+    def _sessionid(self) -> str:
+        """Find a session cookie, if there is one."""
+        text = self._cookie_text()
+        if not text:
+            return ""
+        if "=" not in text:
+            # A bare sessionid.
+            return text.strip()
+        return sessionid_from_cookies(parse_cookie_source(text))
+
+    def _cookie_map(self) -> dict[str, str]:
+        """The cookies as a map, so the phone can be read out of them.
+
+        The "ig_did" cookie is the device id of the phone that owns the
+        session, and the "mid" cookie is its machine id. They are the two
+        values that tell the bot which phone to wear.
+        """
+        text = self._cookie_text()
+        if not text or "=" not in text:
+            return {}
+        out: dict[str, str] = {}
+        for cookie in parse_cookie_source(text):
+            name = str(cookie.get("name") or "")
+            if name:
+                out[name] = str(cookie.get("value") or "")
+        return out
+
+    def _sign_in_with_cookie_alone(self, client, sid: str) -> str:
+        """Sign in with nothing but the cookie.
+
+        The library ends its sign-in with a profile lookup over the web,
+        and that lookup is the first thing Instagram refuses when it does
+        not like a session. The cookie itself is often still good.
+
+        So the bot builds the session by hand: the user id is printed at
+        the front of the sessionid, the signed Authorization header is
+        built from it, and the one endpoint that never needs a profile is
+        asked whether the session is alive. The name of the account comes
+        from the last good sign-in.
+        """
+        match = re.match(r"^(\d+)", sid or "")
+        if not match:
+            return ""
+        user_id = match.group(1)
+        try:
+            client.settings["cookies"] = {"sessionid": sid}
+            client.authorization_data = {
+                "ds_user_id": user_id,
+                "sessionid": sid,
+                "should_use_header_over_cookies": True,
+            }
+            client.user_id = int(user_id)
+            # The old jar has to go: a jar with two sessionids sends both,
+            # and Instagram answers that with a refusal.
+            try:
+                client.private.cookies.clear()
+            except Exception:  # noqa: BLE001
+                pass
+            client.private.cookies.set("sessionid", sid)
+            token = str(self._cookie_map().get("csrftoken") or "")
+            if token:
+                client.private.cookies.set("csrftoken", token)
+                try:
+                    client.token = token
+                except Exception:  # noqa: BLE001
+                    pass
+            client.private.headers.update(client.base_headers)
+            client.private.headers.update({"Authorization": client.authorization})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not build the session by hand: %s", exc)
+            return ""
+
+        username = str(self._load_settings().get("username") or "")
+        try:
+            client.private_request("friendships/show/%s/" % user_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("the cookie alone did not work either: %s", exc)
+            return ""
+        log.info("signed in with the cookie alone (uid %s)", user_id)
+        return username
+
+    def install_cookie(self, text: str) -> dict[str, Any]:
+        """Put a new cookie in place and sign in with it.
+
+        The cookie is the one thing that has to change when Instagram
+        revokes a session. Doing that through the Render dashboard and a
+        redeploy is a long way round, so the cookie can also be posted to
+        the control API: it is written to the session file with mode 600
+        - never to the repository - and the session is rebuilt from it.
+
+        It may be the bare sessionid or the whole cookie line the browser
+        copied. The cookie is not printed anywhere.
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return {"ok": False, "error": "no cookie given"}
+        sid = raw
+        if "=" in raw:
+            sid = sessionid_from_cookies(parse_cookie_source(raw))
+        if not sid:
+            return {"ok": False, "error": "no sessionid in that cookie"}
+
+        settings = self._load_settings()
+        settings["installed_cookie"] = raw
+        settings["installed_at"] = time.time()
+        try:
+            path = self.settings_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+            path.chmod(0o600)
+        except OSError as exc:
+            return {"ok": False, "error": f"could not save the cookie: {exc}"}
+
+        # Try it now, so the answer is honest.
+        self._dead = False
+        self._dead_reason = ""
+        try:
+            self.open()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"Instagram refused that cookie: {exc}"}
+        try:
+            works = bool(self.verify())
+        except Exception:  # noqa: BLE001
+            works = False
+
+        # The running bot still holds the old client. Marking the session
+        # as changed makes the watch loop rebuild and rewire, so the new
+        # cookie is the one that is used from now on.
+        self._dead = True
+        self._dead_reason = "a new cookie was installed - rebuilding"
+        self._status.dead = True
+        return {
+            "ok": works,
+            "user_id": self._status.user_id,
+            "username": self._status.username,
+            "detail": (
+                "the cookie is saved and the session works"
+                if works
+                else "the cookie is saved, but the session does not answer yet"
+            ),
+        }
 
     def _password(self) -> str:
         return str(
@@ -173,18 +328,33 @@ class SessionManager:
 
         settings = self._load_settings()
         proxy = str(self.cfg.get("network.proxy", "") or "") or None
-        delay = self.cfg.get("network.delay_range", [1, 3]) or [1, 3]
-        timeout = int(self.cfg.get("network.request_timeout", 10) or 10)
+        delay = self.cfg.get("network.delay_range", [0.05, 0.35]) or [0.05, 0.35]
+        # instagrapi calls its pause before every request
+        # "request_timeout", which is a terrible name for it: it is a
+        # sleep, not a timeout. It used to be wired to the HTTP timeout
+        # here, so every single call the bot made slept for ten seconds
+        # before it was even sent — a scan of two hundred pages became an
+        # hour of sleeping, and the only way to get through the list was
+        # to stop waiting. The pause and the timeout are two different
+        # things now.
+        pause = float(self.cfg.get("network.request_pause", 0.5) or 0.5)
+        timeout = int(self.cfg.get("network.request_timeout", 20) or 20)
         retries = int(self.cfg.get("network.session_retries", 3) or 3)
 
         client = IGClient(
             settings=settings or None,
             proxy=proxy,
             delay_range=list(delay),
-            request_timeout=timeout,
+            request_timeout=pause,
             session_retry_total=retries,
             session_retry_backoff_factor=2,
         )
+        # The HTTP timeout is the other thing: how long a request may take
+        # before it is given up on.
+        try:
+            client.private.read_timeout = timeout
+        except Exception:  # noqa: BLE001
+            pass
 
         # Put on the identity that was working last time, so the account
         # keeps looking like the same phone on the same app version.
@@ -193,6 +363,18 @@ class SessionManager:
             self.protocol.apply(client, identity)
         except Exception as exc:  # noqa: BLE001
             log.warning("could not apply the saved app identity: %s", exc)
+
+        # Put on the phone the cookie belongs to.
+        #
+        # The session cookie was issued to one phone, and the "ig_did"
+        # cookie says which. When the bot wears a different one, Instagram
+        # sees one account on two devices at once - which is the shape of
+        # a stolen session - and answers that shape slowly and thinly.
+        try:
+            device = self.protocol.device_identity(self._cookie_map())
+            self.protocol.apply_device(client, device)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not apply the saved phone identity: %s", exc)
 
         return client
 
@@ -207,13 +389,29 @@ class SessionManager:
 
         sid = self._sessionid()
         if sid:
+            username = ""
             try:
                 client.login_by_sessionid(sid)
+                username = client.username or ""
+            except Exception as exc:  # noqa: BLE001
+                # The library finishes the sign-in by asking Instagram for
+                # the profile over the *web*, and that is the first thing
+                # Instagram refuses when it does not like a session. The
+                # library throws the whole session away when that happens,
+                # even though the cookie is still good for the private API
+                # where everything the bot does actually lives. So the bot
+                # signs in by hand before it gives up.
+                log.warning("the usual sign-in failed (%s) - trying the cookie alone", exc)
+                username = self._sign_in_with_cookie_alone(client, sid)
+                if not username and not client.user_id:
+                    self.mark_dead(f"the session cookie was refused: {exc}")
+                    log.warning("session cookie login failed: %s", exc)
+            if client.user_id:
                 self.mark_alive()
                 self._status = SessionStatus(
                     ok=True,
                     mode=MODE_SESSIONID,
-                    username=client.username or "",
+                    username=username or "",
                     user_id=str(client.user_id or ""),
                     detail="authenticated with the session cookie",
                     last_login=time.time(),
@@ -222,11 +420,8 @@ class SessionManager:
                 self._save_settings(client)
                 self._client = client
                 self._api = self._wrap(client)
-                log.info("logged in as %s via session cookie", client.username)
+                log.info("logged in as %s via session cookie", username or client.user_id)
                 return self._api
-            except Exception as exc:  # noqa: BLE001
-                self.mark_dead(f"the session cookie was refused: {exc}")
-                log.warning("session cookie login failed: %s", exc)
 
         username = str(self.cfg.get("account.username", "") or "")
         password = self._password()

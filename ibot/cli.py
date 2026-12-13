@@ -294,6 +294,7 @@ def cmd_watch(args) -> int:
         token=token_from_env() if api_enabled else "",
         started_at=time.time(),
         session_state=session.health,
+        session_install=session.install_cookie,
         log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
     )
     httpd = serve(ctx, port=port)
@@ -520,6 +521,7 @@ def cmd_serve(args) -> int:
         token=token,
         started_at=time.time(),
         session_state=session.health,
+        session_install=session.install_cookie,
         log_file=cfg.resolve("logging.file") if cfg.get("logging.file") else None,
     )
     server = serve(ctx, port=port)

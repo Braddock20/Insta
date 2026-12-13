@@ -52,8 +52,10 @@ def turbo(client):
     touched: list[tuple[Any, str, Any]] = []
     private = getattr(client, "private", None)
     for owner, attr, value in (
+        # The pause before every request goes away during a read-only
+        # scan. The timeout does not: a request that hangs must still
+        # give up.
         (private, "request_timeout", 0),
-        (private, "timeout", 0),
         # Not zero. A pause of exactly zero milliseconds, over and over,
         # is a machine's fingerprint — the app never asks for two things
         # in the same millisecond, and neither should the bot. Twenty

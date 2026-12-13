@@ -180,6 +180,12 @@ send  /unfollowall confirm  to do it for real.
 ### Why the cleanup is safe
 
 * The picture is taken again first, so the list is not from yesterday.
+* **A picture that is not the whole truth is refused.** Instagram answers
+  a request it does not trust with an empty list and no error at all. An
+  empty follower list would say "everybody you follow does not follow you
+  back", so zero is treated as a failure and never as a fact, the diff is
+  only made from two whole lists, and a cleanup stops with an explanation
+  instead of unfollowing the account.
 * The order is shuffled, because a person does not unfollow in alphabetical
   order.
 * The removals go through the fast engine, which does them in parallel.
@@ -190,6 +196,7 @@ send  /unfollowall confirm  to do it for real.
 | What | How |
 |---|---|
 | The whole graph | The Rust engine walks both lists at once, without building Python objects |
+| A page of the list | About 1.2 seconds through the small door, instead of 6.5 - 9.5 through the app fingerprint |
 | The removals | The engine does them in parallel (`unfollow.concurrency`) |
 | The follows | The same, through the engine's `follow` op |
 | The command | The note-to-self thread is cached by id — one request a poll, not twenty |
@@ -208,14 +215,37 @@ Instagram's private API does not only check *what* you ask for — it checks
 different clients, is flagged in minutes. So the bot keeps one identity and
 one rhythm:
 
-- **One phone.** The fast engine does not invent a client of its own. It
-  borrows the live client's device headers (device id, android id, family
-  device id, timezone, capabilities, the nav chain, the app version), its
-  cookie jar and its `Authorization` header. A request that carries the
-  right sessionid but the wrong fingerprint is a request from a stranger.
+- **One phone, and it is the right one.** The fast engine does not invent a
+  client of its own. It borrows the live client's device headers (device id,
+  android id, family device id, timezone, capabilities, the nav chain, the
+  app version), its cookie jar and its `Authorization` header. A request
+  that carries the right sessionid but the wrong fingerprint is a request
+  from a stranger.
+
+  And the phone is not invented either: the `ig_did` cookie is the device
+  id of the phone that owns the session, so that is the one the bot wears.
+  Two runs in a row wearing two different device ids with the same cookie
+  is one account on two devices at once - the shape of a stolen session,
+  and the shape Instagram answers slowly and thinly.
 - **One way of speaking.** Actions go out the way the app sends them:
   `friendships/create/{id}/` and `friendships/destroy/{id}/`, with the body
   wrapped in `signed_body=SIGNATURE.…` and the device fields inside it.
+- **Two doors.** A read and an action are not the same request. An action
+  is an action, and it goes out the way the app sends it. A read is only
+  a question, so it goes out through the small door: two cookies, five
+  headers, no token, no device ids, no claim.
+
+  The difference was measured on the live account, on the same page, in
+  the same minute:
+
+  | | time per page | the answer |
+  |---|---|---|
+  | the app fingerprint | 6.5 - 9.5 s | 35 KB - and after a while, an empty list |
+  | the small door | 1.2 - 2.8 s | the same accounts, every time |
+
+  Instagram is not slow because the request is wrong. It is slow because
+  the request claims more than it can prove, and the claim is where the
+  time goes.
 - **One rhythm.** No pause is ever exactly the same length twice — the
   page delay and the gaps between the follows and the unfollows are all
   jittered.

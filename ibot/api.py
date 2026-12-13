@@ -49,6 +49,9 @@ class APIContext:
     token: str = ""
     started_at: float = 0.0
     session_state: Callable[[], dict] | None = None
+    # Puts a new session cookie in place. Set by the app that owns the
+    # session manager.
+    session_install: Callable[[str], dict] | None = None
     log_file: Path | None = None
 
 
@@ -191,6 +194,10 @@ class _Handler(BaseHTTPRequestHandler):
                                             "queued a suggestion run"))
             return
 
+        if path == "/api/session":
+            self._install_session(payload)
+            return
+
         self._send({"error": "not found", "path": path}, status=404)
 
     # ------------------------------------------------------------- responses
@@ -291,6 +298,33 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             return []
         return content[-max(1, min(lines, 2000)):]
+
+    def _install_session(self, payload: dict) -> None:
+        """Put a new session cookie in place, without a redeploy.
+
+        The cookie is the one thing that has to change when Instagram
+        revokes a session, and doing that through the Render dashboard and
+        a redeploy is a long way round at three in the morning. Posting it
+        here is quick, and the answer says straight away whether
+        Instagram accepted it.
+
+        The cookie is written to the session file with mode 600. It is
+        never written to the repository and never printed.
+        """
+        ctx = self.ctx
+        raw = str(payload.get("cookie") or payload.get("sessionid") or "").strip()
+        if not raw:
+            self._send({"error": "cookie is required"}, status=400)
+            return
+        if ctx is None or ctx.session_install is None:
+            self._send({"error": "this service cannot take a cookie"}, status=501)
+            return
+        try:
+            result = ctx.session_install(raw)
+        except Exception as exc:  # noqa: BLE001
+            self._send({"ok": False, "error": str(exc)}, status=502)
+            return
+        self._send(result, status=200 if result.get("ok") else 400)
 
     def _enqueue_action(
         self,

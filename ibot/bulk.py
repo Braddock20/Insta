@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
@@ -36,16 +37,122 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+import requests
+
 from . import log
 
 log = log.get(__name__)
 
 BIN_NAMES = ("igfast", "igfast.exe")
 DEFAULT_APP_ID = "567067343352427"
+# The private API, where the connection lists live.
+API_ROOT = "https://i.instagram.com/api/v1"
 DEFAULT_UA = (
     "Instagram 449.0.0.52.84 Android (34/14; 480dpi; 1344x2992; "
     "Google/google; Pixel 8 Pro; husky; husky; en_US; 1079242191)"
 )
+
+
+class LightReader:
+    """The small request that Instagram answers fastest.
+
+    Everything here was measured on the live account, on the same page,
+    in the same minute:
+
+    * the full app fingerprint - 44 headers, the device ids, the signed
+      Authorization token - answered in 6.5 to 9.5 seconds;
+    * the same page with five headers and two cookies answered in 1.2 to
+      2.8 seconds, with the same accounts in the answer;
+    * and after a while the big one started answering with an *empty*
+      list, while the small one kept coming back whole.
+
+    The difference is not the network. The difference is what the request
+    claims. The big one says "I am the phone app, this device, signed with
+    this token" - and the device it claims is not the device the cookie
+    belongs to, so Instagram spends its time on the claim instead of on the
+    answer. The small one claims only what it can prove.
+
+    A *write* is different: a follow or an unfollow is an action, and an
+    action has to come from the app. That path keeps the full fingerprint
+    and the signature. Reading and writing are two different doors.
+    """
+
+    def __init__(
+        self,
+        sessionid: str,
+        csrftoken: str,
+        user_agent: str = "",
+        app_id: str = "",
+        proxy: str = "",
+        timeout: int = 20,
+    ):
+        self.sessionid = sessionid
+        self.csrftoken = csrftoken
+        self.user_agent = user_agent or DEFAULT_UA
+        self.app_id = app_id or DEFAULT_APP_ID
+        self.timeout = max(5, int(timeout or 20))
+        self._session = requests.Session()
+        if proxy:
+            self._session.proxies = {"http": proxy, "https": proxy}
+
+    def headers(self) -> dict[str, str]:
+        """The five headers that are sent, and no more."""
+        return {
+            "User-Agent": self.user_agent,
+            "X-IG-App-ID": self.app_id,
+            "Accept": "*/*",
+            "X-CSRFToken": self.csrftoken,
+        }
+
+    def cookies(self) -> dict[str, str]:
+        """The two cookies that are sent, and no more.
+
+        The browser cookies - "datr", "rur", "ds_user_id" and the rest -
+        are not sent to the API host. Measured twice: the list endpoint
+        answers HTTP 403 when "ds_user_id" is in the jar, and HTTP 200
+        when it is not, with everything else the same.
+        """
+        return {"sessionid": self.sessionid, "csrftoken": self.csrftoken}
+
+    def get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        """One page of the list.
+
+        A page that failed because the network hiccuped is tried again: a
+        scan is hundreds of pages, and one bad page would end the walk. A
+        page that is *refused* is not tried again - a refusal is an answer,
+        and asking again is asking too much.
+        """
+        url = f"{API_ROOT}/{path.lstrip(chr(47))}"
+        last = ""
+        for attempt in range(3):
+            try:
+                response = self._session.get(
+                    url,
+                    headers=self.headers(),
+                    params=params,
+                    cookies=self.cookies(),
+                    timeout=self.timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                last = f"{type(exc).__name__}: {exc}"
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if response.status_code >= 500:
+                last = f"HTTP {response.status_code}"
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if response.status_code >= 400:
+                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:160]}")
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise RuntimeError(f"the answer was not json: {exc}") from exc
+            if isinstance(data, dict) and data.get("status") == "fail":
+                raise RuntimeError(str(data.get("message") or "the request was refused"))
+            if not isinstance(data, dict) or "users" not in data:
+                raise RuntimeError("the answer had no users in it")
+            return data
+        raise RuntimeError(last or "the request failed")
 
 
 # --------------------------------------------------------------------- result
@@ -272,13 +379,34 @@ class BulkEngine:
         device_id = str(getattr(client, "android_device_id", "") or "")
         own_user_id = str(getattr(client, "user_id", "") or "")
         proxy = str(self.cfg.get("network.proxy", "") if self.cfg else "") or ""
+        sessionid = str(cookies.get("sessionid") or "")
+        csrftoken = str(cookies.get("csrftoken") or "")
+
+        # The reading session: two cookies, five headers, no token.
+        #
+        # A read does not have to prove it is the app, and when it tries
+        # to, Instagram charges it for the proof - the same page that
+        # comes back in 1.2 seconds with this answer takes 6.5 to 9.5
+        # seconds with the full fingerprint, and starts coming back empty
+        # after a while. So the reader gets the small door and the
+        # actions keep the big one.
+        read_cookie = f"sessionid={sessionid}; csrftoken={csrftoken}"
+        read_headers = {
+            "User-Agent": user_agent or DEFAULT_UA,
+            "X-IG-App-ID": app_id or DEFAULT_APP_ID,
+            "Accept": "*/*",
+            "X-CSRFToken": csrftoken,
+        }
+
         return {
-            "sessionid": cookies.get("sessionid", ""),
-            "csrftoken": cookies.get("csrftoken", ""),
+            "sessionid": sessionid,
+            "csrftoken": csrftoken,
             "app_id": app_id or DEFAULT_APP_ID,
             "user_agent": user_agent or DEFAULT_UA,
             "ig_www_claim": claim,
             "cookie": cookie,
+            "read_cookie": read_cookie,
+            "read_headers": read_headers,
             "proxy": proxy,
             "headers": headers,
             "authorization": authorization,
@@ -286,6 +414,28 @@ class BulkEngine:
             "device_id": device_id,
             "own_user_id": own_user_id,
         }
+
+    def _light_reader(self) -> LightReader | None:
+        """The small reader, built from the live client's session."""
+        client = getattr(self.client, "cl", None)
+        if client is None:
+            return None
+        cookies = self._cookies(client)
+        sessionid = str(cookies.get("sessionid") or "")
+        if not sessionid:
+            return None
+        csrftoken = str(cookies.get("csrftoken") or "")
+        user_agent = ""
+        try:
+            user_agent = str((getattr(client, "settings", {}) or {}).get("user_agent") or "")
+        except Exception:  # noqa: BLE001
+            user_agent = ""
+        if not user_agent:
+            user_agent = str(getattr(getattr(client, "private", None), "user_agent", "") or "")
+        app_id = str(getattr(client, "app_id", "") or "") or DEFAULT_APP_ID
+        proxy = str(self.cfg.get("network.proxy", "") if self.cfg else "") or ""
+        timeout = int(self._num("network.request_timeout", 20))
+        return LightReader(sessionid, csrftoken, user_agent, app_id, proxy, timeout)
 
     def _rust_ready(self) -> bool:
         """Can the Rust engine authenticate at all?
@@ -425,11 +575,15 @@ class BulkEngine:
         out_path: Path | None,
         limit: int,
     ) -> ListResult:
-        """The same walk, done with instagrapi.
+        """The same walk, done in Python.
 
-        This is the reference implementation: it uses exactly the call
-        instagrapi itself makes, so it keeps working even if Instagram
-        changes the shape of the answer.
+        This is the reference implementation: it asks the endpoint the
+        engine asks and reads the answer the same way, so it keeps working
+        when Instagram changes the shape of it.
+
+        What it does not do is dress up as the phone app. The list is read
+        with the small request, which is the one Instagram answers quickly
+        and keeps answering.
         """
         started = time.time()
         users: list[dict] = []
@@ -441,27 +595,30 @@ class BulkEngine:
             return ListResult(ok=False, engine="python", error="no client")
 
         page_size = self._num("speed.page_size", 200)
-        with self._turbo():
-            while True:
-                params: dict[str, Any] = {
-                    "count": page_size,
-                    "rank_token": f"{user_id}_{uuid.uuid4().hex}",
-                    "search_surface": "follow_list_page",
-                    "query": "",
-                    "enable_groups": "true",
-                }
-                if cursor:
-                    params["max_id"] = cursor
-                try:
-                    data = client.private_request(
-                        f"friendships/{user_id}/{kind}/", params=params
-                    ) or {}
-                except Exception as exc:  # noqa: BLE001
-                    error = str(exc)
-                    break
-                rows = data.get("users") or []
-                if not rows and pages:
-                    break
+        delay_ms = self._num("speed.request_delay_ms", 120)
+        breather_every = self._num("speed.page_breather_every", 20)
+        breather_ms = self._num("speed.page_breather_ms", 3000)
+        reader = self._light_reader()
+        if reader is None:
+            return ListResult(ok=False, engine="python", error="no session for the reader")
+        while True:
+            params: dict[str, Any] = {
+                "count": page_size,
+                "rank_token": f"{user_id}_{uuid.uuid4().hex}",
+                "search_surface": "follow_list_page",
+                "query": "",
+                "enable_groups": "true",
+            }
+            if cursor:
+                params["max_id"] = cursor
+            try:
+                data = reader.get(f"friendships/{user_id}/{kind}/", params) or {}
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+                break
+            rows = data.get("users") or []
+            if not rows and pages:
+                break
                 for row in rows:
                     user = _as_user(row)
                     if user:
@@ -474,6 +631,14 @@ class BulkEngine:
                 if not nxt or nxt == cursor:
                     break
                 cursor = nxt
+                # The same rhythm the Rust engine keeps: a short, never
+                # quite the same pause between the pages, and a longer one
+                # every so often. A person scrolls, looks at the screen,
+                # and scrolls again.
+                if delay_ms:
+                    time.sleep(delay_ms / 1000.0 * random.uniform(0.5, 1.5))
+                if breather_every and pages % breather_every == 0:
+                    time.sleep(breather_ms / 1000.0)
 
         seen: dict[str, dict] = {}
         for user in users:
@@ -980,6 +1145,25 @@ class Scanner:
                 )
 
         if "followers" in kinds and "following" in kinds:
+            # The diff is only made from two lists that are both the whole
+            # truth. An empty list Instagram handed over would otherwise
+            # turn into "everybody you follow does not follow you back",
+            # and the bot would take that as a reason to unfollow all of
+            # them.
+            thin = [
+                kind
+                for kind in kinds
+                if not summary["lists"].get(kind, {}).get("ok")
+                or not summary["lists"].get(kind, {}).get("complete", True)
+            ]
+            if thin:
+                summary["ok"] = False
+                summary.setdefault("warnings", []).append(
+                    "the diff was not made - the "
+                    + " and ".join(thin)
+                    + " list is not the whole truth"
+                )
+                return summary
             diff = self.engine.diff(
                 folder / "followers.jsonl",
                 folder / "following.jsonl",
@@ -1057,6 +1241,17 @@ class Scanner:
         result = self.engine.list_connections(kind, user_id, out=path, limit=0)
         result.expected = int(expected or 0)
 
+        # A list that lost half of itself is not the truth either.
+        # Instagram hands out thin pages when it is not answering, and a
+        # picture that lost nine tenths of itself is not a picture.
+        previous = self._stored_count(kind)
+        if result.count and previous and result.count * 2 < previous:
+            result.complete = False
+            result.errors.append(
+                f"the {kind} list came back with {result.count} of the {previous} "
+                "accounts the last scan found - Instagram is not answering"
+            )
+
         if not result.ok:
             result.complete = False
             if expected:
@@ -1097,12 +1292,30 @@ class Scanner:
         return result
 
     def _looks_complete(self, count: int, expected: int) -> bool:
-        """Does this list look like the whole list?"""
-        if not expected:
-            return True
+        """Does this list look like the whole list?
+
+        An empty list is never the whole list. Instagram answers a request
+        it does not trust with an empty list and no error at all, and a
+        graph that suddenly has no followers in it says "everybody you
+        follow does not follow you back". The bot would then unfollow all
+        of them - on Instagram's word, not on the account's. So zero is a
+        failure, not a fact.
+        """
         if count <= 0:
             return False
+        if not expected:
+            return True
         return count >= expected - self._tolerance(expected)
+
+    def _stored_count(self, kind: str) -> int:
+        """How many accounts the last scan put in the table for this list."""
+        if self.store is None:
+            return 0
+        try:
+            rows = self.store.connections(kind)
+        except Exception:  # noqa: BLE001
+            return 0
+        return len(rows or [])
 
 
 # ------------------------------------------------------------------ helpers

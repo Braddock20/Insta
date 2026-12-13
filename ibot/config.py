@@ -40,9 +40,14 @@ DEFAULTS: dict[str, Any] = {
         # The proxy is only needed if the account is used from a country
         # Instagram does not expect. Leave it empty otherwise.
         "proxy": "",
-        # A small random delay between API calls, in seconds. Turbo mode
-        # already skips this while a scan is running.
-        "delay_range": [0.05, 0.2],
+        # The pause before every request, in seconds. instagrapi calls
+        # this "request_timeout", which is a confusing name: it is a
+        # sleep, not a timeout. Ten seconds of it turns a scan of two
+        # hundred pages into an hour of sleeping.
+        "request_pause": 0.5,
+        # The random part of the pause, in seconds.
+        "delay_range": [0.05, 0.35],
+        # How long a request may take before it is given up on.
         "request_timeout": 20,
         "session_retries": 3,
     },
@@ -110,6 +115,12 @@ DEFAULTS: dict[str, Any] = {
         "limit": 0,
         # How many in the "unfollow everybody" run. 0 means no limit.
         "all_limit": 0,
+        # How old the picture of the graph may be when people are removed.
+        #
+        # A picture that is not the whole truth is not a picture, and an
+        # old one is not a fresh one either. When the last scan was thin
+        # or too long ago, the bot refuses to remove anybody and says so.
+        "max_graph_age_minutes": 60,
         # The pause between two removals, in seconds.
         "gap_min": 2,
         "gap_max": 5,

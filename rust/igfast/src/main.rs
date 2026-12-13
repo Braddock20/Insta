@@ -51,6 +51,17 @@ struct Session {
     /// The whole cookie jar, already joined by Python.
     #[serde(default)]
     cookie: String,
+    /// The reading session: two cookies and five headers.
+    ///
+    /// A read does not have to prove it is the phone app, and when it
+    /// tries, Instagram charges it for the proof. The same page answers
+    /// in about 1.2 seconds this way and in 6.5 to 9.5 seconds with the
+    /// full fingerprint - and after a while the full fingerprint is
+    /// answered with an empty list.
+    #[serde(default)]
+    read_cookie: String,
+    #[serde(default)]
+    read_headers: HashMap<String, String>,
     #[serde(default)]
     proxy: String,
     /// The device headers of the live client — the same phone.
@@ -198,8 +209,41 @@ impl Engine {
         })
     }
 
-    fn with_headers(&self, mut req: ureq::Request) -> ureq::Request {
+    fn with_headers(&self, mut req: ureq::Request, light: bool) -> ureq::Request {
         let s = &self.session;
+
+        if light {
+            // The reading door.
+            //
+            // The big door is for actions: a follow or an unfollow has to
+            // come from the app, with the signature and the phone. A read
+            // is not an action, and the big door is expensive - the same
+            // page answers in about 1.2 seconds here and in 6.5 to 9.5
+            // seconds there, and after a while Instagram answers it with
+            // an empty list. So a read goes through the small door, and
+            // the small door only says what it can prove.
+            for (name, value) in s.read_headers.iter() {
+                req = req.set(name.as_str(), value.as_str());
+            }
+            if !s.user_agent.is_empty() {
+                req = req.set("User-Agent", &s.user_agent);
+            }
+            if !s.app_id.is_empty() {
+                req = req.set("X-IG-App-ID", &s.app_id);
+            }
+            if !s.csrftoken.is_empty() {
+                req = req.set("X-CSRFToken", &s.csrftoken);
+            }
+            let cookie = if !s.read_cookie.is_empty() {
+                s.read_cookie.clone()
+            } else {
+                format!("sessionid={}; csrftoken={}", s.sessionid, s.csrftoken)
+            };
+            if !cookie.is_empty() {
+                req = req.set("Cookie", &cookie);
+            }
+            return req.set("Accept", "*/*");
+        }
 
         // The device headers of the live client, first. Everything the app
         // would send about itself, so the engine is the same phone and not
@@ -256,8 +300,8 @@ impl Engine {
             .set("Connection", "keep-alive")
     }
 
-    fn get_json(&self, url: &str) -> Result<Value, String> {
-        let req = self.with_headers(self.agent.get(url));
+    fn get_json(&self, url: &str, light: bool) -> Result<Value, String> {
+        let req = self.with_headers(self.agent.get(url), light);
         let text = match req.call() {
             Ok(resp) => resp.into_string().map_err(|e| format!("{e}"))?,
             Err(ureq::Error::Status(code, resp)) => {
@@ -304,7 +348,7 @@ impl Engine {
     }
 
     fn post_form(&self, url: &str, body: &str) -> Result<Value, String> {
-        let req = self.with_headers(self.agent.post(url)).set(
+        let req = self.with_headers(self.agent.post(url), false).set(
             "Content-Type",
             "application/x-www-form-urlencoded",
         );
@@ -375,7 +419,7 @@ fn walk(
             url.push_str(&format!("&max_id={}", encode(c)));
         }
 
-        let body = match engine.get_json(&url) {
+        let body = match engine.get_json(&url, true) {
             Ok(v) => v,
             Err(err) => {
                 errors.lock().unwrap().push(format!("page {pages}: {err}"));
@@ -744,7 +788,7 @@ fn dispatch(req: &Request) -> Value {
                 "{API}/discover/chaining/?module=profile&target_id={}&profile_chaining_check=false&eligible_for_threads_cta=false",
                 encode(target)
             );
-            match engine.get_json(&url) {
+            match engine.get_json(&url, false) {
                 Ok(v) => {
                     let mut users: Vec<User> = Vec::new();
                     if let Some(rows) = v.get("users").and_then(|u| u.as_array()) {
@@ -776,7 +820,7 @@ fn dispatch(req: &Request) -> Value {
             // each other"` for one account. (`users/{id}/info/` refuses the
             // unsigned requests this engine makes.)
             let url = format!("{API}/friendships/show/{}/", encode(&req.user_id));
-            match engine.get_json(&url) {
+            match engine.get_json(&url, true) {
                 Ok(v) => json!({"ok": true, "engine": "rust", "user": v}),
                 Err(e) => json!({"ok": false, "error": e}),
             }

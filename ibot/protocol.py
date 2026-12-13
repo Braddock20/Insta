@@ -37,6 +37,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from . import log
 
@@ -104,6 +105,51 @@ class AppIdentity:
         }
 
 
+@dataclass
+class DeviceIdentity:
+    """The phone the bot wears.
+
+    This is the part that was getting the account noticed.
+
+    The session cookie in this project was issued to one phone - the one
+    the user was signed in on. The "ig_did" cookie says which: it is that
+    phone's device id, and Instagram puts the same value in the
+    "X-IG-Device-ID" header of every request the phone makes.
+
+    The bot used to invent its own. instagrapi makes a fresh uuid every
+    time a client is built, and two runs in a row were seen wearing
+    "90e9cbff-..." and "88e6bb00-..." with the *same* session cookie.
+    To Instagram that is one account appearing on two devices at once,
+    which is the exact shape of a stolen session, and it answers that
+    shape with a slow, degraded answer instead of data.
+
+    So the phone is no longer invented. It is taken from the cookie when
+    the cookie knows it, and remembered when the cookie does not.
+    """
+
+    uuid: str = ""
+    phone_id: str = ""
+    android_device_id: str = ""
+    mid: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "uuid": self.uuid,
+            "phone_id": self.phone_id,
+            "android_device_id": self.android_device_id,
+            "mid": self.mid,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DeviceIdentity":
+        return cls(
+            uuid=str(data.get("uuid") or ""),
+            phone_id=str(data.get("phone_id") or ""),
+            android_device_id=str(data.get("android_device_id") or ""),
+            mid=str(data.get("mid") or ""),
+        )
+
+
 # Newest first. The first entry is what the bot wears until a probe says
 # otherwise.
 REGISTRY: list[AppIdentity] = [
@@ -137,6 +183,9 @@ class ProtocolState:
     working: bool = True
     detail: str = ""
     probes: list[dict] = field(default_factory=list)
+    # The phone. Remembered next to the app version, because the two
+    # belong together: one phone, one app version, one session.
+    device: DeviceIdentity = field(default_factory=DeviceIdentity)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +198,7 @@ class ProtocolState:
             "working": self.working,
             "detail": self.detail,
             "probes": self.probes,
+            "phone": self.device.as_dict(),
         }
 
 
@@ -212,10 +262,81 @@ class ProtocolManager:
                 checked_at=float(data.get("checked_at") or 0.0),
                 working=bool(data.get("working", True)),
                 detail=str(data.get("detail") or "restored"),
+                device=DeviceIdentity.from_dict(data.get("phone") or {}),
             )
         else:
             self.state = ProtocolState(identity=REGISTRY[0], detail="default")
         return self.state.identity
+
+    # -------------------------------------------------------------- phone
+    def device_identity(self, cookies: dict[str, str] | None = None) -> DeviceIdentity:
+        """The phone the bot wears - the one the cookie belongs to.
+
+        The cookie wins: "ig_did" is the device id the phone that owns
+        this session uses, and "mid" is its machine id. When the cookie
+        carries them, the bot wears them. When it does not, the phone
+        that was worn last time is worn again - one phone, one session,
+        for as long as the bot runs.
+
+        Nothing here is random per request. The whole point is that the
+        answer is the *same* answer tomorrow.
+        """
+        cookies = cookies or {}
+        saved = self.state.device
+        ig_did = str(cookies.get("ig_did") or "").strip()
+        mid = str(cookies.get("mid") or "").strip()
+        device = DeviceIdentity(
+            uuid=ig_did or saved.uuid,
+            phone_id=saved.phone_id,
+            android_device_id=saved.android_device_id,
+            mid=mid or saved.mid,
+        )
+        if not device.uuid:
+            device.uuid = str(uuid4())
+        if not device.phone_id:
+            device.phone_id = str(uuid4())
+        if not device.android_device_id:
+            device.android_device_id = "android-" + uuid4().hex[:16]
+        if device != saved:
+            self.state.device = device
+            self._save()
+            log.info(
+                "phone: device %s, family %s%s",
+                device.uuid,
+                device.phone_id,
+                " (taken from the cookie)" if ig_did else "",
+            )
+        return device
+
+    def apply_device(self, client, device: DeviceIdentity) -> DeviceIdentity:
+        """Put the phone on a live client.
+
+        instagrapi builds its headers from four values - the device id,
+        the family device id, the android id and the machine id - and it
+        makes new ones for every client it builds. Overwriting them here
+        means the client wears the phone the cookie belongs to.
+        """
+        uuids = dict(getattr(client, "settings", {}).get("uuids") or {})
+        uuids.update(
+            {
+                "uuid": device.uuid,
+                "phone_id": device.phone_id,
+                "android_device_id": device.android_device_id,
+            }
+        )
+        for name in ("client_session_id", "advertising_id", "request_id", "tray_session_id"):
+            if not uuids.get(name):
+                uuids[name] = str(uuid4())
+        try:
+            client.settings["uuids"] = uuids
+            client.uuid = device.uuid
+            client.phone_id = device.phone_id
+            client.android_device_id = device.android_device_id
+            client.mid = device.mid
+            client.settings["mid"] = device.mid
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not put the phone on the client: %s", exc)
+        return device
 
     def apply(self, client, identity: AppIdentity) -> AppIdentity:
         """Put an identity on a live client."""

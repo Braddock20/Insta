@@ -35,10 +35,18 @@ network:
   # expect. Example: "http://user:pass@host:port".
   proxy: ""
 
-  # A random pause between API calls, in seconds. Kept very low for speed.
-  # Turbo mode already skips this while a scan is running.
-  delay_range: [0.05, 0.2]
+  # The pause before every request, in seconds. instagrapi calls this
+  # "request_timeout", which is a confusing name: it is a sleep, not a
+  # timeout. The bot used to wire ten seconds of it into every call, so
+  # a scan of two hundred pages was an hour of sleeping.
+  request_pause: 0.5
 
+  # The random part of the pause, in seconds. The pause above is fixed
+  # and this one is not, so two requests are never exactly the same
+  # distance apart.
+  delay_range: [0.05, 0.35]
+
+  # How long a request may take before it is given up on, in seconds.
   request_timeout: 20
   session_retries: 3
 
@@ -123,6 +131,13 @@ unfollow:
 
   # How many in the "unfollow everybody" run. 0 means no limit.
   all_limit: 0
+
+  # How old the picture of the graph may be when people are removed.
+  #
+  # A picture that is not the whole truth is not a picture, and an old
+  # one is not a fresh one either. When the last scan was thin or too
+  # long ago, the bot refuses to remove anybody and says so.
+  max_graph_age_minutes: 60
 
   # The pause between two removals, in seconds.
   gap_min: 2

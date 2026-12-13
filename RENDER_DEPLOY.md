@@ -24,7 +24,7 @@ image. That was the thing that kept getting the account restricted.
 
    | Variable | What it does |
    |---|---|
-   | `IGBOT_SESSIONID` | **The login.** The value of the `sessionid` cookie from your browser. Treat it like a password. |
+   | `IGBOT_SESSIONID` | **The login.** The value of the `sessionid` cookie from your browser - or the whole cookie line you copied, the bot reads both. Treat it like a password. |
    | `IGBOT_API_TOKEN` | Any long random string. It protects the control API. Without it every route except `/api/health` stays closed. |
    | `IGBOT_LOG_LEVEL` | `INFO` by default. |
    | `IGBOT_POLL_SECONDS` | How often the conversation is read. The push channel is the fast path. |
@@ -100,6 +100,26 @@ endpoint answering, and waits.
 Put a fresh cookie in `IGBOT_SESSIONID` and the next deploy picks it up.
 The gap between the attempts is deliberately long — every attempt is a
 login call, and Instagram counts those against the account.
+
+### Or post it, without a deploy
+
+The cookie can also be handed to the running service:
+
+```bash
+curl -X POST https://<your-service>/api/session \
+  -H "Authorization: Bearer $IGBOT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cookie": "csrftoken=...; sessionid=..."}'
+```
+
+The answer says straight away whether Instagram accepted it. The cookie is
+written to the session file with mode 600 — never to the repository, never
+to a log — and the bot picks it up on its next pass. The environment
+variable stays the answer for a cold start; the posted cookie is the
+newest one.
+
+This endpoint needs `IGBOT_API_TOKEN`. Without a token the API is closed
+to everything except `/api/health`, which is the right default.
 
 ---
 

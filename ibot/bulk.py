@@ -232,12 +232,23 @@ class BulkEngine:
             app_id = ""
         if not app_id:
             app_id = DEFAULT_APP_ID
-        # Only the two cookies the private API needs are sent. The whole jar
-        # is not safe to hand over: ``ds_user_id`` makes Instagram answer
-        # HTTP 403 ("something went wrong") on the friendships endpoints, and
-        # the engine does not need it.
+        # The cookies the private API needs, and the device identity that
+        # goes with them.
+        #
+        # ``ds_user_id`` is left out on purpose: it makes Instagram answer
+        # HTTP 403 ("something went wrong") on the friendships endpoints,
+        # and the engine does not need it.
+        #
+        # ``ig_did`` and ``mid`` are kept, and that matters: the engine
+        # makes its requests without the signature instagrapi adds, so if
+        # it also dropped the device identity, Instagram would see two
+        # different phones using one session — the shape of traffic that
+        # gets an account restricted. Same cookies, same device: one
+        # phone, two ways of talking to it.
         cookie = "; ".join(
-            f"{name}={cookies[name]}" for name in ("sessionid", "csrftoken") if cookies.get(name)
+            f"{name}={cookies[name]}"
+            for name in ("sessionid", "csrftoken", "ig_did", "mid")
+            if cookies.get(name)
         )
         proxy = str(self.cfg.get("network.proxy", "") if self.cfg else "") or ""
         return {

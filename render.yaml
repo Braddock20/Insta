@@ -5,7 +5,9 @@
 # deploy.
 #
 # The free plan gives 512 MB of RAM. That is enough here — the bot uses
-# about 70 MB — because there is no browser in the image.
+# about 70 MB — because there is no browser in the image. The Rust engine
+# is compiled during the Docker build, so the fast engine is there from
+# the first start.
 
 services:
   - type: web
@@ -17,13 +19,11 @@ services:
     autoDeploy: true
     envVars:
       # The sessionid cookie from your browser. This is the whole login.
+      # It is a full login to your account — never put it in the repository.
       - key: IGBOT_SESSIONID
         sync: false
       # Protects every route except /api/health.
       - key: IGBOT_API_TOKEN
-        sync: false
-      # Optional: the AI backend.
-      - key: OPENAI_API_KEY
         sync: false
       - key: IGBOT_LOG_LEVEL
         value: INFO

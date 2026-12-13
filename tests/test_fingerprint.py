@@ -211,12 +211,18 @@ def test_the_real_csrf_token_goes_into_the_jar(cfg, monkeypatch):
     monkeypatch.setenv("IGBOT_SESSIONID", "csrftoken=REAL; sessionid=57014374477:x:27:y")
     manager = SessionManager(cfg)
 
-    class _Private:
+    class _Jar:
+        """A stand-in for the cookie jar, which has a set() of its own."""
+
         def __init__(self):
-            self.cookies = {}
+            self.stored = {}
 
         def set(self, name, value):
-            self.cookies[name] = value
+            self.stored[name] = value
+
+    class _Private:
+        def __init__(self):
+            self.cookies = _Jar()
 
     class _Client:
         def __init__(self):
@@ -225,7 +231,7 @@ def test_the_real_csrf_token_goes_into_the_jar(cfg, monkeypatch):
 
     client = _Client()
     manager._put_the_real_token(client)
-    assert client.private.cookies["csrftoken"] == "REAL"
+    assert client.private.cookies.stored["csrftoken"] == "REAL"
     assert client._token == "REAL"
 
 

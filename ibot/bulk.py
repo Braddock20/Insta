@@ -840,7 +840,8 @@ class Scanner:
             # A client without a live session — the fake the tests use —
             # already knows its own graph. Ask it instead of walking the
             # network.
-            results = {kind: self._local_list(kind, username) for kind in kinds}
+            results = {kind: self._local_list(kind, username, folder) for kind in kinds}
+            summary["engine"] = "local"
         elif len(kinds) > 1 and self.engine.engine() == "rust":
             # The two lists are walked at the same time when the Rust
             # engine is in charge. It is a separate process, so two walks
@@ -910,11 +911,13 @@ class Scanner:
         return summary
 
 
-    def _local_list(self, kind: str, username: str) -> ListResult:
+    def _local_list(self, kind: str, username: str, folder: Path) -> ListResult:
         """Read the graph from the client itself.
 
         Used when the client has no live session behind it — the fake in
-        the tests knows its own graph, so there is nothing to walk.
+        the tests knows its own graph, so there is nothing to walk. The
+        list is written to disk like every other one, so the diff that
+        works out the three groups has something to read.
         """
         started = time.time()
         people = self.client.connections(kind, username, 0)
@@ -930,12 +933,14 @@ class Scanner:
             }
             for p in people
         ]
+        write_jsonl(folder / f"{kind}.jsonl", users)
         return ListResult(
             ok=True,
             engine="local",
             kind=kind,
             count=len(users),
             elapsed_ms=int((time.time() - started) * 1000),
+            path=str(folder / f"{kind}.jsonl"),
             users=users,
         )
 

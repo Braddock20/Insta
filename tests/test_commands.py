@@ -58,6 +58,14 @@ def test_whoami(router):
     assert "@me" in answer
 
 
+def test_the_scan_reports_the_three_groups(router):
+    """The scan says how many non-followers, mutuals and fans it found."""
+    answer = router.run("/scan")
+    assert "non-followers: 2" in answer
+    assert "mutuals: 1" in answer
+    assert "fans: 1" in answer
+
+
 def test_nonfollowers_lists_the_ones_that_do_not_follow_back(router, client):
     router.run("/scan")
     answer = router.run("/nonfollowers")
